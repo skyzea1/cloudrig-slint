@@ -3,6 +3,7 @@ package gcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -12,10 +13,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
 
 func TestClassifyBillingSKU(t *testing.T) {
@@ -1323,5 +1328,861 @@ func BenchmarkFetchRegionBillingRates(b *testing.B) {
 		b.StopTimer()
 		b.ReportMetric(float64(reqCount.Load())/float64(b.N), "req/op")
 		b.ReportMetric(float64(payloadBytes.Load())/float64(b.N), "payload_bytes/op")
+	})
+}
+
+type discoverMockOptions struct {
+	tokenDelay        time.Duration
+	tokenErr          error
+	fxDelay           time.Duration
+	fxRate            float64
+	projectsAPI       []string
+	projectsGcloud    []string
+	zones             []string
+	aggInstances403   bool
+	aggDisks403       bool
+	endpointDelay     time.Duration
+	onEndpointRequest func(kind string, r *http.Request)
+	onFXStart         func(ctx context.Context)
+}
+
+func classifyDiscoverEndpoint(path string) string {
+	switch {
+	case path == "/projects-api":
+		return "projects"
+	case path == "/billing":
+		return "billing"
+	case strings.HasSuffix(path, "/zones"):
+		return "zones"
+	case strings.HasSuffix(path, "/global/snapshots"):
+		return "snapshots"
+	case strings.HasSuffix(path, "/global/firewalls"):
+		return "firewalls"
+	case strings.HasSuffix(path, "/aggregated/instances"):
+		return "instances_aggregated"
+	case strings.HasSuffix(path, "/instances"):
+		return "instances_zonal"
+	case strings.HasSuffix(path, "/aggregated/disks"):
+		return "disks_aggregated"
+	case strings.HasSuffix(path, "/disks"):
+		return "disks_zonal"
+	case strings.HasSuffix(path, "/resourcePolicies"):
+		return "resourcePolicies"
+	case strings.HasSuffix(path, "/acceleratorTypes"):
+		return "acceleratorTypes"
+	case strings.HasSuffix(path, "/machineTypes"):
+		return "machineTypes"
+	default:
+		return "unknown:" + path
+	}
+}
+
+func setupDiscoverMock(tb testing.TB, opts discoverMockOptions) *httptest.Server {
+	tb.Helper()
+	if opts.fxRate == 0 {
+		opts.fxRate = 4.45
+	}
+	if opts.zones == nil {
+		opts.zones = []string{"asia-southeast1-b", "us-central1-a", "us-central1-b"}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kind := classifyDiscoverEndpoint(r.URL.Path)
+		if opts.onEndpointRequest != nil {
+			opts.onEndpointRequest(kind, r)
+		}
+		if opts.endpointDelay > 0 {
+			select {
+			case <-time.After(opts.endpointDelay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		switch kind {
+		case "projects":
+			type projItem struct {
+				ProjectID string `json:"projectId"`
+			}
+			items := make([]projItem, 0, len(opts.projectsAPI))
+			for _, p := range opts.projectsAPI {
+				items = append(items, projItem{ProjectID: p})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"projects": items})
+
+		case "billing":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"skus": []map[string]any{
+					{
+						"description":    "Spot Preemptible NVIDIA L4 GPU running in Americas",
+						"serviceRegions": []string{"us-central1", "asia-southeast1"},
+						"category":       map[string]string{"resourceFamily": "Compute", "resourceGroup": "GPU", "usageType": "Preemptible"},
+						"pricingInfo": []map[string]any{{
+							"pricingExpression": map[string]any{
+								"tieredRates": []map[string]any{{"unitPrice": map[string]any{"units": "0", "nanos": 220000000}}},
+							},
+						}},
+					},
+					{
+						"description":    "NVIDIA L4 GPU running in Americas",
+						"serviceRegions": []string{"us-central1", "asia-southeast1"},
+						"category":       map[string]string{"resourceFamily": "Compute", "resourceGroup": "GPU", "usageType": "OnDemand"},
+						"pricingInfo": []map[string]any{{
+							"pricingExpression": map[string]any{
+								"tieredRates": []map[string]any{{"unitPrice": map[string]any{"units": "0", "nanos": 600000000}}},
+							},
+						}},
+					},
+					{
+						"description":    "Spot Preemptible G2 Instance Core running in Americas",
+						"serviceRegions": []string{"us-central1", "asia-southeast1"},
+						"category":       map[string]string{"resourceFamily": "Compute", "resourceGroup": "CPU", "usageType": "Preemptible"},
+						"pricingInfo": []map[string]any{{
+							"pricingExpression": map[string]any{
+								"tieredRates": []map[string]any{{"unitPrice": map[string]any{"units": "0", "nanos": 20000000}}},
+							},
+						}},
+					},
+					{
+						"description":    "Spot Preemptible G2 Instance Ram running in Americas",
+						"serviceRegions": []string{"us-central1", "asia-southeast1"},
+						"category":       map[string]string{"resourceFamily": "Compute", "resourceGroup": "RAM", "usageType": "Preemptible"},
+						"pricingInfo": []map[string]any{{
+							"pricingExpression": map[string]any{
+								"tieredRates": []map[string]any{{"unitPrice": map[string]any{"units": "0", "nanos": 3000000}}},
+							},
+						}},
+					},
+				},
+			})
+
+		case "zones":
+			type zoneItem struct {
+				Name string `json:"name"`
+			}
+			items := make([]zoneItem, 0, len(opts.zones))
+			for _, z := range opts.zones {
+				items = append(items, zoneItem{Name: z})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+
+		case "snapshots":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"name":              "cloudrig-snap-1",
+						"status":            "READY",
+						"diskSizeGb":        "200",
+						"storageBytes":      "104857600",
+						"creationTimestamp": "2026-01-01T00:00:00Z",
+						"sourceDisk":        "projects/p/zones/us-central1-a/disks/games-disk",
+					},
+				},
+			})
+
+		case "firewalls":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"name":    "default-allow-ssh",
+						"network": "global/networks/default",
+						"allowed": []map[string]any{{"IPProtocol": "tcp", "ports": []string{"22"}}},
+					},
+					{
+						"name":    "cloudrig-sunshine",
+						"network": "global/networks/default",
+						"allowed": []map[string]any{{"IPProtocol": "udp", "ports": []string{"47998-48000"}}},
+					},
+				},
+			})
+
+		case "instances_aggregated":
+			if opts.aggInstances403 {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"code":403,"message":"aggregated instances forbidden"}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": map[string]any{
+					"zones/us-central1-a": map[string]any{
+						"instances": []map[string]any{
+							{
+								"name":              "rig-alpha",
+								"status":            "RUNNING",
+								"machineType":       "zones/us-central1-a/machineTypes/g2-standard-4",
+								"networkInterfaces": []map[string]any{{"accessConfigs": []map[string]any{{"natIP": "34.10.10.1"}}}},
+								"guestAccelerators": []map[string]any{{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-l4"}},
+								"scheduling":        map[string]any{"provisioningModel": "SPOT"},
+							},
+						},
+					},
+				},
+			})
+
+		case "instances_zonal":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"name":              "rig-zonal-fallback",
+						"status":            "TERMINATED",
+						"machineType":       "zones/us-central1-a/machineTypes/g2-standard-4",
+						"guestAccelerators": []map[string]any{{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-l4"}},
+						"scheduling":        map[string]any{"provisioningModel": "SPOT"},
+					},
+				},
+			})
+
+		case "disks_aggregated":
+			if opts.aggDisks403 {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"code":403,"message":"aggregated disks forbidden"}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": map[string]any{
+					"zones/us-central1-a": map[string]any{
+						"disks": []map[string]any{
+							{
+								"name":   "games-disk",
+								"sizeGb": "500",
+								"type":   "zones/us-central1-a/diskTypes/pd-ssd",
+								"status": "READY",
+								"users":  []string{"zones/us-central1-a/instances/rig-alpha"},
+							},
+						},
+					},
+				},
+			})
+
+		case "disks_zonal":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"name":   "zonal-fallback-disk",
+						"sizeGb": "250",
+						"type":   "zones/us-central1-a/diskTypes/pd-balanced",
+						"status": "READY",
+					},
+				},
+			})
+
+		case "resourcePolicies":
+			// Extract region from /compute/v1/projects/{proj}/regions/{region}/resourcePolicies
+			parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			reg := ""
+			for i := 0; i+1 < len(parts); i++ {
+				if parts[i] == "regions" {
+					reg = parts[i+1]
+					break
+				}
+			}
+			if reg == "mars-west1" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":404,"message":"unknown region"}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"name": "cloudrig-stop-" + reg,
+						"instanceSchedulePolicy": map[string]any{
+							"timeZone":       "UTC",
+							"vmStopSchedule": map[string]any{"schedule": "0 4 * * *"},
+						},
+					},
+				},
+			})
+
+		case "acceleratorTypes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"name": "nvidia-l4", "description": "NVIDIA L4", "maximumCardsPerInstance": 1},
+				},
+			})
+
+		case "machineTypes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"name":      "g2-standard-4",
+						"guestCpus": 4,
+						"memoryMb":  16384,
+						"accelerators": []map[string]any{
+							{"guestAcceleratorType": "nvidia-l4", "guestAcceleratorCount": 1},
+						},
+					},
+				},
+			})
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"unexpected endpoint"}}`))
+		}
+	}))
+
+	origBillingURL := billingCatalogBaseURL
+	origBillingDir := billingCacheDir
+	origProjectsURL := projectsAPIEndpoint
+	origComputeURL := discoverComputeBaseURL
+	origAccessToken := discoverAccessToken
+	origFetchFX := discoverFetchUSDToMYR
+	origFetchGcloud := discoverFetchProjectsGcloud
+	origHTTPClient := discoverNewHTTPClient
+
+	billingCatalogBaseURL = srv.URL + "/billing"
+	billingCacheDir = tb.TempDir()
+	projectsAPIEndpoint = srv.URL + "/projects-api"
+	discoverComputeBaseURL = srv.URL + "/compute/v1"
+	discoverAccessToken = func(ctx context.Context, credFile string) (string, time.Time, error) {
+		if opts.tokenDelay > 0 {
+			select {
+			case <-time.After(opts.tokenDelay):
+			case <-ctx.Done():
+				return "", time.Time{}, ctx.Err()
+			}
+		}
+		if opts.tokenErr != nil {
+			return "", time.Time{}, opts.tokenErr
+		}
+		return "mock-token", time.Now().Add(time.Hour), nil
+	}
+	discoverFetchUSDToMYR = func(ctx context.Context, hc *http.Client) float64 {
+		if opts.onFXStart != nil {
+			opts.onFXStart(ctx)
+		}
+		if opts.fxDelay > 0 {
+			select {
+			case <-time.After(opts.fxDelay):
+			case <-ctx.Done():
+				return 0
+			}
+		}
+		return opts.fxRate
+	}
+	discoverFetchProjectsGcloud = func(ctx context.Context) []string {
+		return slices.Clone(opts.projectsGcloud)
+	}
+	discoverNewHTTPClient = func() *http.Client {
+		return srv.Client()
+	}
+
+	tb.Cleanup(func() {
+		srv.Close()
+		billingCatalogBaseURL = origBillingURL
+		billingCacheDir = origBillingDir
+		projectsAPIEndpoint = origProjectsURL
+		discoverComputeBaseURL = origComputeURL
+		discoverAccessToken = origAccessToken
+		discoverFetchUSDToMYR = origFetchFX
+		discoverFetchProjectsGcloud = origFetchGcloud
+		discoverNewHTTPClient = origHTTPClient
+	})
+
+	return srv
+}
+
+func TestDiscoverConcurrentOverlapConfiguredProjectAndZone(t *testing.T) {
+	expected := []string{
+		"projects",
+		"zones",
+		"snapshots",
+		"firewalls",
+		"instances_aggregated",
+		"disks_aggregated",
+		"billing",
+		"resourcePolicies",
+		"acceleratorTypes",
+		"machineTypes",
+	}
+
+	var (
+		mu          sync.Mutex
+		arrived     = map[string]bool{}
+		allArrived  = make(chan struct{})
+		fxRelease   = make(chan struct{})
+		fxReleased  sync.Once
+		barrierDone sync.Once
+	)
+
+	setupDiscoverMock(t, discoverMockOptions{
+		projectsAPI: []string{"proj-alpha", "proj-beta"},
+		zones:       []string{"us-central1-a", "us-central1-b"},
+		onFXStart: func(ctx context.Context) {
+			// Hold FX until at least one post-token Compute query has started.
+			// If Discover waited for FX before starting GCP queries, this would time out.
+			select {
+			case <-fxRelease:
+			case <-time.After(5 * time.Second):
+				t.Errorf("FX was not decoupled from token-dependent GCP queries")
+			case <-ctx.Done():
+			}
+		},
+		onEndpointRequest: func(kind string, r *http.Request) {
+			fxReleased.Do(func() { close(fxRelease) })
+			mu.Lock()
+			arrived[kind] = true
+			if len(arrived) == len(expected) {
+				barrierDone.Do(func() { close(allArrived) })
+			}
+			mu.Unlock()
+
+			// Every endpoint waits until all 10 endpoints are simultaneously in flight.
+			select {
+			case <-allArrived:
+			case <-time.After(5 * time.Second):
+				mu.Lock()
+				var missing []string
+				for _, k := range expected {
+					if !arrived[k] {
+						missing = append(missing, k)
+					}
+				}
+				mu.Unlock()
+				t.Errorf("endpoint %q timed out waiting for concurrent overlap; missing endpoints: %v", kind, missing)
+			case <-r.Context().Done():
+			}
+		},
+	})
+
+	env := &config.Env{Values: map[string]string{
+		"GCP_PROJECT": "proj-alpha",
+		"GCP_ZONE":    "us-central1-a",
+	}}
+	res := Discover(context.Background(), env)
+
+	if !slices.Equal(res.Projects, []string{"proj-alpha", "proj-beta"}) {
+		t.Fatalf("Projects = %v, want [proj-alpha proj-beta]", res.Projects)
+	}
+	if !slices.Equal(res.Zones, []string{"us-central1-a", "us-central1-b"}) {
+		t.Fatalf("Zones = %v, want [us-central1-a us-central1-b]", res.Zones)
+	}
+	if res.USDToMYR != 4.45 {
+		t.Fatalf("USDToMYR = %v, want 4.45", res.USDToMYR)
+	}
+	if !res.LivePricing || len(res.Presets) == 0 {
+		t.Fatalf("expected live pricing and presets, got LivePricing=%v Presets=%d", res.LivePricing, len(res.Presets))
+	}
+	if len(res.Instances) != 1 || len(res.Disks) != 1 || len(res.Snapshots) != 1 || len(res.Firewalls) != 1 || len(res.Schedules) != 1 {
+		t.Fatalf("unexpected resource counts: instances=%d disks=%d snaps=%d firewalls=%d schedules=%d",
+			len(res.Instances), len(res.Disks), len(res.Snapshots), len(res.Firewalls), len(res.Schedules))
+	}
+}
+
+func TestDiscoverRegressionNoSerialProjectOrZoneWaterfall(t *testing.T) {
+	// Independent queries that must start BEFORE fetchProjectsAPI and listZones return.
+	independent := []string{
+		"snapshots",
+		"firewalls",
+		"instances_aggregated",
+		"disks_aggregated",
+		"billing",
+		"resourcePolicies",
+		"acceleratorTypes",
+		"machineTypes",
+	}
+
+	var (
+		mu              sync.Mutex
+		seenIndependent = map[string]bool{}
+		releaseGate     = make(chan struct{})
+		releaseOnce     sync.Once
+	)
+
+	setupDiscoverMock(t, discoverMockOptions{
+		projectsAPI: []string{"proj-alpha", "proj-extra"},
+		zones:       []string{"us-central1-a", "us-central1-b"},
+		onEndpointRequest: func(kind string, r *http.Request) {
+			if kind == "projects" || kind == "zones" {
+				// Block projects and zones until ALL independent queries have already started.
+				// If Discover reverts to awaiting fetchProjectsAPI or listZones first, this fails.
+				select {
+				case <-releaseGate:
+				case <-time.After(3 * time.Second):
+					mu.Lock()
+					var missing []string
+					for _, k := range independent {
+						if !seenIndependent[k] {
+							missing = append(missing, k)
+						}
+					}
+					mu.Unlock()
+					t.Errorf("regression: %s blocked independent queries from starting; missing=%v", kind, missing)
+				case <-r.Context().Done():
+				}
+				return
+			}
+			mu.Lock()
+			seenIndependent[kind] = true
+			if len(seenIndependent) == len(independent) {
+				releaseOnce.Do(func() { close(releaseGate) })
+			}
+			mu.Unlock()
+		},
+	})
+
+	env := &config.Env{Values: map[string]string{
+		"GCP_PROJECT": "proj-alpha",
+		"GCP_ZONE":    "us-central1-a",
+	}}
+	res := Discover(context.Background(), env)
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+	if !slices.Equal(res.Projects, []string{"proj-alpha", "proj-extra"}) {
+		t.Fatalf("Projects = %v, want [proj-alpha proj-extra]", res.Projects)
+	}
+}
+
+func TestDiscoverParityAllConfigModes(t *testing.T) {
+	t.Run("configured project and zone", func(t *testing.T) {
+		setupDiscoverMock(t, discoverMockOptions{
+			projectsAPI: []string{"proj-b", "proj-a"},
+			zones:       []string{"us-central1-b", "us-central1-a"},
+		})
+		res := Discover(context.Background(), &config.Env{Values: map[string]string{
+			"GCP_PROJECT": "proj-a",
+			"GCP_ZONE":    "us-central1-a",
+		}})
+		if res.Provider != "gcp" {
+			t.Fatalf("Provider = %q, want gcp", res.Provider)
+		}
+		if !slices.Equal(res.Projects, []string{"proj-a", "proj-b"}) {
+			t.Fatalf("Projects = %v, want [proj-a proj-b]", res.Projects)
+		}
+		if !slices.Equal(res.Zones, []string{"us-central1-a", "us-central1-b"}) {
+			t.Fatalf("Zones = %v, want [us-central1-a us-central1-b]", res.Zones)
+		}
+		if !res.LivePricing || len(res.Presets) != 1 {
+			t.Fatalf("LivePricing=%v Presets=%+v", res.LivePricing, res.Presets)
+		}
+		if !slices.Equal(res.Presets[0].Zones, []string{"us-central1-a"}) {
+			t.Fatalf("Preset zones = %v, want [us-central1-a]", res.Presets[0].Zones)
+		}
+		if len(res.Schedules) != 1 || res.Schedules[0].Region != "us-central1" {
+			t.Fatalf("Schedules = %+v, want us-central1", res.Schedules)
+		}
+		if len(res.Warnings) != 0 {
+			t.Fatalf("unexpected warnings: %v", res.Warnings)
+		}
+	})
+
+	t.Run("configured project and region with Any zone", func(t *testing.T) {
+		var (
+			mu              sync.Mutex
+			zonalAccelCalls []string
+		)
+		setupDiscoverMock(t, discoverMockOptions{
+			projectsAPI: []string{"proj-a"},
+			zones:       []string{"asia-southeast1-b", "us-central1-b", "us-central1-a"},
+			onEndpointRequest: func(kind string, r *http.Request) {
+				if kind == "acceleratorTypes" {
+					mu.Lock()
+					zonalAccelCalls = append(zonalAccelCalls, r.URL.Path)
+					mu.Unlock()
+				}
+			},
+		})
+		res := Discover(context.Background(), &config.Env{Values: map[string]string{
+			"GCP_PROJECT": "proj-a",
+			"GCP_REGION":  "us-central1",
+			"GCP_ZONE":    "Any",
+		}})
+		if len(res.Presets) != 1 {
+			t.Fatalf("expected 1 merged preset, got %+v", res.Presets)
+		}
+		if !slices.Equal(res.Presets[0].Zones, []string{"us-central1-a", "us-central1-b"}) {
+			t.Fatalf("merged preset zones = %v, want [us-central1-a us-central1-b]", res.Presets[0].Zones)
+		}
+		if !strings.Contains(res.Presets[0].GPULabel, "[Zones: a,b]") {
+			t.Fatalf("expected multi-zone label tag [Zones: a,b], got %q", res.Presets[0].GPULabel)
+		}
+		if len(zonalAccelCalls) != 2 {
+			t.Fatalf("expected 2 zonal acceleratorTypes queries in us-central1, got %v", zonalAccelCalls)
+		}
+	})
+
+	t.Run("unset project with credential fallback and sorted union", func(t *testing.T) {
+		credPath := filepath.Join(t.TempDir(), "sa.json")
+		if err := os.WriteFile(credPath, []byte(`{"project_id":"proj-cred"}`), 0o600); err != nil {
+			t.Fatalf("write cred file: %v", err)
+		}
+		var (
+			mu          sync.Mutex
+			usedProject string
+		)
+		setupDiscoverMock(t, discoverMockOptions{
+			projectsAPI:    nil, // trigger gcloud fallback
+			projectsGcloud: []string{"proj-zeta", "proj-alpha"},
+			zones:          []string{"us-central1-a"},
+			onEndpointRequest: func(kind string, r *http.Request) {
+				if kind == "zones" {
+					parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+					for i := 0; i+1 < len(parts); i++ {
+						if parts[i] == "projects" {
+							mu.Lock()
+							usedProject = parts[i+1]
+							mu.Unlock()
+							break
+						}
+					}
+				}
+			},
+		})
+		res := Discover(context.Background(), &config.Env{Values: map[string]string{
+			"GCP_CREDENTIALS_FILE": credPath,
+			"GCP_ZONE":             "us-central1-a",
+		}})
+		if !slices.Equal(res.Projects, []string{"proj-alpha", "proj-cred", "proj-zeta"}) {
+			t.Fatalf("Projects = %v, want [proj-alpha proj-cred proj-zeta]", res.Projects)
+		}
+		if usedProject != "proj-alpha" {
+			t.Fatalf("activeProj = %q, want proj-alpha (sorted res.Projects[0])", usedProject)
+		}
+	})
+
+	t.Run("unset region and zone falls back to first zone", func(t *testing.T) {
+		setupDiscoverMock(t, discoverMockOptions{
+			projectsAPI: []string{"proj-a"},
+			zones:       []string{"asia-southeast1-b", "us-central1-a"},
+		})
+		res := Discover(context.Background(), &config.Env{Values: map[string]string{
+			"GCP_PROJECT": "proj-a",
+		}})
+		if len(res.Presets) != 1 || !slices.Equal(res.Presets[0].Zones, []string{"asia-southeast1-b"}) {
+			t.Fatalf("expected fallback to asia-southeast1-b, got Presets=%+v", res.Presets)
+		}
+		if len(res.Schedules) != 1 || res.Schedules[0].Region != "asia-southeast1" {
+			t.Fatalf("expected schedules in asia-southeast1, got %+v", res.Schedules)
+		}
+		if !res.LivePricing {
+			t.Fatalf("expected LivePricing=true for fallback region asia-southeast1")
+		}
+	})
+
+	t.Run("misconfigured region falls back to first zone and reruns regional queries", func(t *testing.T) {
+		var (
+			mu             sync.Mutex
+			policyRegions  []string
+			billingQueries int
+		)
+		setupDiscoverMock(t, discoverMockOptions{
+			projectsAPI: []string{"proj-a"},
+			zones:       []string{"us-central1-a", "us-central1-b"},
+			onEndpointRequest: func(kind string, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if kind == "resourcePolicies" {
+					parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+					for i := 0; i+1 < len(parts); i++ {
+						if parts[i] == "regions" {
+							policyRegions = append(policyRegions, parts[i+1])
+						}
+					}
+				}
+				if kind == "billing" {
+					billingQueries++
+				}
+			},
+		})
+		res := Discover(context.Background(), &config.Env{Values: map[string]string{
+			"GCP_PROJECT": "proj-a",
+			"GCP_REGION":  "mars-west1",
+		}})
+		if len(res.Presets) != 1 || !slices.Equal(res.Presets[0].Zones, []string{"us-central1-a"}) {
+			t.Fatalf("expected fallback to us-central1-a, got Presets=%+v", res.Presets)
+		}
+		if len(res.Schedules) != 1 || res.Schedules[0].Region != "us-central1" || res.Schedules[0].Name != "cloudrig-stop-us-central1" {
+			t.Fatalf("expected fallback schedules for us-central1, got %+v", res.Schedules)
+		}
+		if !res.LivePricing {
+			t.Fatalf("expected LivePricing=true from fallback region us-central1")
+		}
+		if !slices.Contains(policyRegions, "mars-west1") || !slices.Contains(policyRegions, "us-central1") {
+			t.Fatalf("expected eager mars-west1 and fallback us-central1 resourcePolicies calls, got %v", policyRegions)
+		}
+		if billingQueries == 0 {
+			t.Fatalf("expected billing queries to run")
+		}
+	})
+
+	t.Run("aggregated 403 zonal fallback with unset GCP_ZONE", func(t *testing.T) {
+		setupDiscoverMock(t, discoverMockOptions{
+			projectsAPI:     []string{"proj-a"},
+			zones:           []string{"us-central1-a", "us-central1-b"},
+			aggInstances403: true,
+			aggDisks403:     true,
+		})
+		res := Discover(context.Background(), &config.Env{Values: map[string]string{
+			"GCP_PROJECT": "proj-a",
+			"GCP_REGION":  "us-central1",
+			"GCP_ZONE":    "Any",
+		}})
+		if len(res.Instances) != 1 || res.Instances[0].Name != "rig-zonal-fallback" || res.Instances[0].Zone != "us-central1-a" {
+			t.Fatalf("expected zonal fallback instance in us-central1-a, got %+v", res.Instances)
+		}
+		if len(res.Disks) != 1 || res.Disks[0].Name != "zonal-fallback-disk" || res.Disks[0].Zone != "us-central1-a" {
+			t.Fatalf("expected zonal fallback disk in us-central1-a, got %+v", res.Disks)
+		}
+		if len(res.Warnings) != 0 {
+			t.Fatalf("unexpected warnings on successful zonal fallback: %v", res.Warnings)
+		}
+	})
+
+	t.Run("aggregated 403 zonal fallback with explicit GCP_ZONE", func(t *testing.T) {
+		setupDiscoverMock(t, discoverMockOptions{
+			projectsAPI:     []string{"proj-a"},
+			zones:           []string{"us-central1-a", "us-central1-b"},
+			aggInstances403: true,
+			aggDisks403:     true,
+		})
+		res := Discover(context.Background(), &config.Env{Values: map[string]string{
+			"GCP_PROJECT": "proj-a",
+			"GCP_ZONE":    "us-central1-b",
+		}})
+		if len(res.Instances) != 1 || res.Instances[0].Name != "rig-zonal-fallback" || res.Instances[0].Zone != "us-central1-b" {
+			t.Fatalf("expected zonal fallback instance in us-central1-b, got %+v", res.Instances)
+		}
+		if len(res.Disks) != 1 || res.Disks[0].Name != "zonal-fallback-disk" || res.Disks[0].Zone != "us-central1-b" {
+			t.Fatalf("expected zonal fallback disk in us-central1-b, got %+v", res.Disks)
+		}
+	})
+
+	t.Run("token failure returns warning and FX rate without leaking goroutines", func(t *testing.T) {
+		setupDiscoverMock(t, discoverMockOptions{
+			tokenErr: errors.New("auth unavailable"),
+			fxRate:   4.50,
+		})
+		res := Discover(context.Background(), &config.Env{Values: map[string]string{
+			"GCP_PROJECT": "proj-a",
+		}})
+		if res.USDToMYR != 4.50 {
+			t.Fatalf("USDToMYR = %v, want 4.50", res.USDToMYR)
+		}
+		if !slices.Equal(res.Projects, []string{"proj-a"}) {
+			t.Fatalf("Projects = %v, want [proj-a]", res.Projects)
+		}
+		if len(res.Warnings) != 1 || res.Warnings[0] != "auth unavailable" {
+			t.Fatalf("Warnings = %v, want [auth unavailable]", res.Warnings)
+		}
+	})
+
+	t.Run("context cancellation returns promptly without hanging", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var inFlight atomic.Int32
+		setupDiscoverMock(t, discoverMockOptions{
+			projectsAPI:   []string{"proj-a"},
+			zones:         []string{"us-central1-a"},
+			endpointDelay: 5 * time.Second,
+			onEndpointRequest: func(kind string, r *http.Request) {
+				if inFlight.Add(1) >= 2 {
+					cancel()
+				}
+			},
+		})
+		start := time.Now()
+		_ = Discover(ctx, &config.Env{Values: map[string]string{
+			"GCP_PROJECT": "proj-a",
+			"GCP_ZONE":    "us-central1-a",
+		}})
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Discover took %v after context cancellation, expected prompt return", elapsed)
+		}
+	})
+}
+
+func BenchmarkDiscoverSimulatedLatency(b *testing.B) {
+	const stageLatency = 20 * time.Millisecond
+
+	env := &config.Env{Values: map[string]string{
+		"GCP_PROJECT": "proj-bench",
+		"GCP_ZONE":    "us-central1-a",
+	}}
+
+	b.Run("ConcurrentPipeline", func(b *testing.B) {
+		setupDiscoverMock(b, discoverMockOptions{
+			tokenDelay:    stageLatency,
+			fxDelay:       stageLatency,
+			endpointDelay: stageLatency,
+			projectsAPI:   []string{"proj-bench", "proj-other"},
+			zones:         []string{"us-central1-a", "us-central1-b"},
+		})
+		ctx := context.Background()
+
+		b.ResetTimer()
+		start := time.Now()
+		for i := 0; i < b.N; i++ {
+			billingCacheDir = b.TempDir()
+			res := Discover(ctx, env)
+			if len(res.Presets) == 0 || !res.LivePricing {
+				b.Fatalf("unexpected discovery result: presets=%d live=%v", len(res.Presets), res.LivePricing)
+			}
+		}
+		elapsed := time.Since(start)
+		b.StopTimer()
+		b.ReportMetric(float64(elapsed.Milliseconds())/float64(b.N), "wall_ms/op")
+	})
+
+	b.Run("SerialWaterfallBaseline", func(b *testing.B) {
+		setupDiscoverMock(b, discoverMockOptions{
+			tokenDelay:    stageLatency,
+			fxDelay:       stageLatency,
+			endpointDelay: stageLatency,
+			projectsAPI:   []string{"proj-bench", "proj-other"},
+			zones:         []string{"us-central1-a", "us-central1-b"},
+		})
+		ctx := context.Background()
+
+		b.ResetTimer()
+		start := time.Now()
+		for i := 0; i < b.N; i++ {
+			billingCacheDir = b.TempDir()
+			hc := discoverNewHTTPClient()
+
+			// Stage 1: wait for both FX and token.
+			var initWG sync.WaitGroup
+			var tok string
+			var tokExp time.Time
+			initWG.Add(2)
+			go func() {
+				defer initWG.Done()
+				_ = discoverFetchUSDToMYR(ctx, hc)
+			}()
+			go func() {
+				defer initWG.Done()
+				tok, tokExp, _ = discoverAccessToken(ctx, "")
+			}()
+			initWG.Wait()
+
+			// Stage 2: await project listing serially.
+			_ = fetchProjectsAPI(ctx, hc, tok)
+
+			// Stage 3: await zone listing serially.
+			c := &Client{
+				Project: "proj-bench",
+				Zone:    "us-central1-a",
+				Region:  "us-central1",
+				HTTP:    hc,
+				BaseURL: discoverComputeBaseURL,
+			}
+			c.setToken(tok, tokExp)
+			_ = c.listZones(ctx)
+
+			// Stage 4: parallel resource, billing, and zonal catalog queries.
+			var wg sync.WaitGroup
+			wg.Add(8)
+			go func() { defer wg.Done(); _, _, _ = fetchRegionBillingRates(ctx, hc, tok, c.Project, c.Region) }()
+			go func() { defer wg.Done(); _, _ = c.listAllInstances(ctx) }()
+			go func() { defer wg.Done(); _, _ = c.listAllDisks(ctx) }()
+			go func() { defer wg.Done(); _, _ = c.ListSnapshots(ctx) }()
+			go func() { defer wg.Done(); _ = c.listFirewalls(ctx) }()
+			go func() { defer wg.Done(); _, _ = c.ListResourcePolicies(ctx) }()
+			go func() { defer wg.Done(); _ = c.listAcceleratorTypesInZone(ctx, c.Zone) }()
+			go func() { defer wg.Done(); _ = c.listMachineTypesInZone(ctx, c.Zone) }()
+			wg.Wait()
+		}
+		elapsed := time.Since(start)
+		b.StopTimer()
+		b.ReportMetric(float64(elapsed.Milliseconds())/float64(b.N), "wall_ms/op")
 	})
 }

@@ -31,8 +31,14 @@ const (
 )
 
 var (
-	billingCatalogBaseURL = "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus"
-	billingCacheDir       = ""
+	billingCatalogBaseURL       = "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus"
+	billingCacheDir             = ""
+	projectsAPIEndpoint         = "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE"
+	discoverComputeBaseURL      = ""
+	discoverAccessToken         = accessTokenWithExpiry
+	discoverFetchUSDToMYR       = fx.FetchUSDToMYR
+	discoverFetchProjectsGcloud = fetchProjectsGcloud
+	discoverNewHTTPClient       = func() *http.Client { return &http.Client{Timeout: 30 * time.Second} }
 )
 
 // DiskInfo describes an existing GCP Compute Engine persistent disk.
@@ -97,144 +103,142 @@ func ProjectIDFromCredFile(path string) string {
 	return strings.TrimSpace(sa.ProjectID)
 }
 
+func discoverProjects(ctx context.Context, hc *http.Client, tok string) []string {
+	if projs := fetchProjectsAPI(ctx, hc, tok); len(projs) > 0 {
+		return projs
+	}
+	return discoverFetchProjectsGcloud(ctx)
+}
+
 // Discover fetches live GCP projects, zones, zone/region-available GPUs & machine types,
 // live Cloud Billing Catalog SKU rates, live USD->MYR exchange rate, VMs, disks, and snapshots.
 func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
-	httpClient := &http.Client{Timeout: 30 * time.Second}
+	httpClient := discoverNewHTTPClient()
 	res := &DiscoveryResult{
 		Provider: "gcp",
 	}
 	zoneSet := map[string]bool{}
 
 	credFile := strings.TrimSpace(env.Get("GCP_CREDENTIALS_FILE"))
+	configuredProj := strings.TrimSpace(env.Get("GCP_PROJECT"))
 	projSet := map[string]bool{}
-	if p := strings.TrimSpace(env.Get("GCP_PROJECT")); p != "" {
-		projSet[p] = true
+	if configuredProj != "" {
+		projSet[configuredProj] = true
 	}
 	if p := ProjectIDFromCredFile(credFile); p != "" {
 		projSet[p] = true
 	}
 
-	// Fetch FX rate concurrently while obtaining the OAuth2 access token.
+	// Fetch FX rate in the background without blocking token-dependent GCP work.
 	var (
 		fxRate float64
-		tok    string
-		tokExp time.Time
-		tokErr error
-		initWG sync.WaitGroup
+		fxWG   sync.WaitGroup
 	)
-	initWG.Add(2)
+	fxWG.Add(1)
 	go func() {
-		defer initWG.Done()
-		fxRate = fx.FetchUSDToMYR(ctx, httpClient)
+		defer fxWG.Done()
+		fxRate = discoverFetchUSDToMYR(ctx, httpClient)
 	}()
-	go func() {
-		defer initWG.Done()
-		tok, tokExp, tokErr = accessTokenWithExpiry(ctx, credFile)
-	}()
-	initWG.Wait()
-	res.USDToMYR = fxRate
 
+	tok, tokExp, tokErr := discoverAccessToken(ctx, credFile)
 	if tokErr != nil {
+		fxWG.Wait()
+		res.USDToMYR = fxRate
 		res.Warnings = append(res.Warnings, tokErr.Error())
 		res.Projects = sortedKeys(projSet)
 		res.Zones = sortedKeys(zoneSet)
 		return res
 	}
 
-	// 1. Discover active GCP projects via Resource Manager API (or gcloud fallback)
-	if projs := fetchProjectsAPI(ctx, httpClient, tok); len(projs) > 0 {
-		for _, p := range projs {
+	// 1. Discover active GCP projects via Resource Manager API (or gcloud fallback).
+	// When GCP_PROJECT is already configured, run project discovery concurrently with
+	// Compute/Billing queries; otherwise await it first to choose res.Projects[0].
+	var (
+		activeProj      string
+		discoveredProjs []string
+		projWG          sync.WaitGroup
+	)
+	if configuredProj != "" {
+		activeProj = configuredProj
+		projWG.Add(1)
+		go func() {
+			defer projWG.Done()
+			discoveredProjs = discoverProjects(ctx, httpClient, tok)
+		}()
+	} else {
+		for _, p := range discoverProjects(ctx, httpClient, tok) {
 			projSet[p] = true
 		}
-	} else if projs := fetchProjectsGcloud(ctx); len(projs) > 0 {
-		for _, p := range projs {
-			projSet[p] = true
+		res.Projects = sortedKeys(projSet)
+		if len(res.Projects) > 0 {
+			activeProj = res.Projects[0]
 		}
-	}
-	res.Projects = sortedKeys(projSet)
-
-	activeProj := strings.TrimSpace(env.Get("GCP_PROJECT"))
-	if activeProj == "" && len(res.Projects) > 0 {
-		activeProj = res.Projects[0]
 	}
 
 	activeZone := strings.TrimSpace(env.Get("GCP_ZONE"))
 	if strings.EqualFold(activeZone, "any") {
 		activeZone = ""
 	}
-	activeRegion := strings.TrimSpace(env.Get("GCP_REGION"))
+	initialRegion := strings.TrimSpace(env.Get("GCP_REGION"))
 	if activeZone != "" {
 		zoneSet[activeZone] = true
-		if activeRegion == "" {
-			activeRegion = RegionFromZone(activeZone)
+		if initialRegion == "" {
+			initialRegion = RegionFromZone(activeZone)
 		}
 	}
 
 	if activeProj != "" {
-		c := &Client{Project: activeProj, Zone: activeZone, Region: activeRegion, CredFile: credFile, HTTP: httpClient}
-		c.setToken(tok, tokExp)
-
-		zList := c.listZones(ctx)
-		for _, z := range zList {
-			zoneSet[z] = true
-		}
-		if activeRegion == "" && len(zList) > 0 {
-			activeRegion = RegionFromZone(zList[0])
-			c.Region = activeRegion
-		}
-
-		// Determine target zones to query:
-		// - If a specific GCP_ZONE is set, query that zone.
-		// - If GCP_ZONE is empty ("Any"), query all live zones in activeRegion in parallel.
-		var targetZones []string
-		if activeZone != "" {
-			targetZones = []string{activeZone}
-		} else if activeRegion != "" {
-			for _, z := range zList {
-				if RegionFromZone(z) == activeRegion {
-					targetZones = append(targetZones, z)
-				}
+		computeBase := discoverComputeBaseURL
+		newClient := func(zone, region string) *Client {
+			c := &Client{
+				Project:  activeProj,
+				Zone:     zone,
+				Region:   region,
+				CredFile: credFile,
+				HTTP:     httpClient,
+				BaseURL:  computeBase,
 			}
-			slices.Sort(targetZones)
+			c.setToken(tok, tokExp)
+			return c
 		}
-		if len(targetZones) == 0 && len(zList) > 0 {
-			targetZones = []string{zList[0]}
-			activeRegion = RegionFromZone(zList[0])
-			c.Region = activeRegion
-		}
-
-		// Ensure c.Zone has a concrete zone for zone-scoped helper fallbacks (like schedules/disks)
-		if c.Zone == "" && len(targetZones) > 0 {
-			c.Zone = targetZones[0]
-		}
+		baseClient := newClient(activeZone, initialRegion)
 
 		type zoneCatalog struct {
 			zone     string
 			accels   map[string]accelInfo
 			machines []machineInfo
 		}
-		zoneCatalogs := make([]zoneCatalog, len(targetZones))
 
 		var (
-			spotSkus     map[string]float64
-			ondemandSkus map[string]float64
-			billingErr   error
-			vms          []VMInfo
-			vmsErr       error
-			disks        []DiskInfo
-			disksErr     error
-			snaps        []SnapshotInfo
-			snapsErr     error
-			firewalls    []FirewallInfo
-			schedules    []ScheduleInfo
-			wg           sync.WaitGroup
+			zList          []string
+			targetZones    []string
+			resolvedRegion = initialRegion
+			fallbackZone   = activeZone
+			zoneCatalogs   []zoneCatalog
+			zonesDone      = make(chan struct{})
+
+			eagerSpotSkus        map[string]float64
+			eagerOndemandSkus    map[string]float64
+			eagerBillingErr      error
+			eagerSchedules       []ScheduleInfo
+			fallbackSpotSkus     map[string]float64
+			fallbackOndemandSkus map[string]float64
+			fallbackBillingErr   error
+			fallbackSchedules    []ScheduleInfo
+
+			vms       []VMInfo
+			vmsErr    error
+			disks     []DiskInfo
+			disksErr  error
+			snaps     []SnapshotInfo
+			snapsErr  error
+			firewalls []FirewallInfo
+			wg        sync.WaitGroup
 		)
 
-		// Query each target zone's accelerators & machineTypes in parallel
-		for idx, z := range targetZones {
+		launchZoneCatalog := func(idx int, zoneName string) {
 			wg.Add(1)
-			go func(i int, zoneName string) {
+			go func(i int, zn string) {
 				defer wg.Done()
 				var zwg sync.WaitGroup
 				var acc map[string]accelInfo
@@ -242,46 +246,137 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 				zwg.Add(2)
 				go func() {
 					defer zwg.Done()
-					acc = c.listAcceleratorTypesInZone(ctx, zoneName)
+					acc = baseClient.listAcceleratorTypesInZone(ctx, zn)
 				}()
 				go func() {
 					defer zwg.Done()
-					mach = c.listMachineTypesInZone(ctx, zoneName)
+					mach = baseClient.listMachineTypesInZone(ctx, zn)
 				}()
 				zwg.Wait()
-				zoneCatalogs[i] = zoneCatalog{zone: zoneName, accels: acc, machines: mach}
-			}(idx, z)
+				zoneCatalogs[i] = zoneCatalog{zone: zn, accels: acc, machines: mach}
+			}(idx, zoneName)
 		}
 
-		// Run billing & project resource queries concurrently
-		wg.Add(6)
+		// Launch explicit-zone catalog queries immediately when GCP_ZONE is configured.
+		if activeZone != "" {
+			targetZones = []string{activeZone}
+			zoneCatalogs = make([]zoneCatalog, 1)
+			launchZoneCatalog(0, activeZone)
+		}
+
+		// Launch regional billing & schedules immediately when region is known.
+		if initialRegion != "" {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				eagerSpotSkus, eagerOndemandSkus, eagerBillingErr = fetchRegionBillingRates(ctx, httpClient, tok, activeProj, initialRegion)
+			}()
+			go func() {
+				defer wg.Done()
+				eagerSchedules, _ = baseClient.ListResourcePolicies(ctx)
+			}()
+		}
+
+		// Launch zone listing and trigger zone/region-dependent queries as soon as it returns.
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if activeRegion != "" {
-				spotSkus, ondemandSkus, billingErr = fetchRegionBillingRates(ctx, httpClient, tok, activeProj, activeRegion)
+			zList = baseClient.listZones(ctx)
+
+			if activeZone == "" {
+				reg := initialRegion
+				if reg == "" && len(zList) > 0 {
+					reg = RegionFromZone(zList[0])
+				}
+				var tz []string
+				if reg != "" {
+					for _, z := range zList {
+						if RegionFromZone(z) == reg {
+							tz = append(tz, z)
+						}
+					}
+					slices.Sort(tz)
+				}
+				if len(tz) == 0 && len(zList) > 0 {
+					tz = []string{zList[0]}
+					reg = RegionFromZone(zList[0])
+				}
+				targetZones = tz
+				resolvedRegion = reg
+				if len(tz) > 0 {
+					fallbackZone = tz[0]
+				}
+				zoneCatalogs = make([]zoneCatalog, len(tz))
+			}
+
+			// Publish resolvedRegion, targetZones, and fallbackZone before unblocking waiters.
+			close(zonesDone)
+
+			if activeZone == "" {
+				for idx, z := range targetZones {
+					launchZoneCatalog(idx, z)
+				}
+			}
+
+			// Run regional billing & schedules for the resolved region if it was initially unknown
+			// or fell back from an unmatched region.
+			if resolvedRegion != "" && resolvedRegion != initialRegion {
+				regClient := newClient(fallbackZone, resolvedRegion)
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					fallbackSpotSkus, fallbackOndemandSkus, fallbackBillingErr = fetchRegionBillingRates(ctx, httpClient, tok, activeProj, resolvedRegion)
+				}()
+				go func() {
+					defer wg.Done()
+					fallbackSchedules, _ = regClient.ListResourcePolicies(ctx)
+				}()
+			}
+		}()
+
+		// Launch project-scoped resource queries concurrently with listZones.
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			vms, vmsErr = baseClient.listAllInstances(ctx)
+			if vmsErr != nil && activeZone == "" {
+				<-zonesDone
+				if fallbackZone != "" {
+					vms, vmsErr = newClient(fallbackZone, resolvedRegion).listInstances(ctx)
+				}
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			vms, vmsErr = c.listAllInstances(ctx)
+			disks, disksErr = baseClient.listAllDisks(ctx)
+			if disksErr != nil && activeZone == "" {
+				<-zonesDone
+				if fallbackZone != "" {
+					disks, disksErr = newClient(fallbackZone, resolvedRegion).listDisks(ctx)
+				}
+			}
 		}()
 		go func() {
 			defer wg.Done()
-			disks, disksErr = c.listAllDisks(ctx)
+			snaps, snapsErr = baseClient.ListSnapshots(ctx)
 		}()
 		go func() {
 			defer wg.Done()
-			snaps, snapsErr = c.ListSnapshots(ctx)
+			firewalls = baseClient.listFirewalls(ctx)
 		}()
-		go func() {
-			defer wg.Done()
-			firewalls = c.listFirewalls(ctx)
-		}()
-		go func() {
-			defer wg.Done()
-			schedules, _ = c.ListResourcePolicies(ctx)
-		}()
+
 		wg.Wait()
+
+		for _, z := range zList {
+			zoneSet[z] = true
+		}
+
+		spotSkus, ondemandSkus, billingErr := eagerSpotSkus, eagerOndemandSkus, eagerBillingErr
+		schedules := eagerSchedules
+		if resolvedRegion != initialRegion {
+			spotSkus, ondemandSkus, billingErr = fallbackSpotSkus, fallbackOndemandSkus, fallbackBillingErr
+			schedules = fallbackSchedules
+		}
 
 		if billingErr != nil {
 			res.Warnings = append(res.Warnings, "live pricing: "+billingErr.Error())
@@ -328,7 +423,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		if len(res.Presets) == 0 {
 			scope := activeZone
 			if scope == "" {
-				scope = activeRegion
+				scope = resolvedRegion
 			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("no live GPU presets discovered in %s", scope))
 		}
@@ -347,6 +442,16 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		res.Schedules = schedules
 	}
 
+	if configuredProj != "" {
+		projWG.Wait()
+		for _, p := range discoveredProjs {
+			projSet[p] = true
+		}
+		res.Projects = sortedKeys(projSet)
+	}
+
+	fxWG.Wait()
+	res.USDToMYR = fxRate
 	res.Zones = sortedKeys(zoneSet)
 	return res
 }
@@ -1244,8 +1349,7 @@ func sortPresets(out []MachinePreset) {
 }
 
 func fetchProjectsAPI(ctx context.Context, hc *http.Client, tok string) []string {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, projectsAPIEndpoint, nil)
 	if err != nil {
 		return nil
 	}
