@@ -30,6 +30,7 @@ const MAX_LOG_LINES: usize = 600;
 const DEFAULT_FX_RATE: f64 = 4.45;
 const FAST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_CONSECUTIVE_STATUS_ERRORS: u32 = 3;
 const DEFAULT_TOAST_TIMEOUT_SECS: u64 = 4;
 const SESSION_TIMER_INTERVAL: Duration = Duration::from_secs(1);
 const BOOTSTRAP_POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -83,11 +84,21 @@ enum SessionWarningLevel {
     Crit2m = 2,
 }
 
-pub(crate) fn status_poll_interval(boot_wait_active: bool, status: &BoxStatus) -> Duration {
-    if boot_wait_active {
-        return FAST_POLL_INTERVAL;
+pub(crate) fn status_poll_interval(
+    boot_wait_active: bool,
+    setup_incomplete: bool,
+    status: &BoxStatus,
+) -> Option<Duration> {
+    if boot_wait_active || setup_incomplete {
+        return None;
     }
     let state_upper = status.state.trim().to_ascii_uppercase();
+    if matches!(
+        state_upper.as_str(),
+        "" | "STOPPED" | "TERMINATED" | "NOT_FOUND"
+    ) {
+        return None;
+    }
     let transitional = matches!(
         state_upper.as_str(),
         "PROVISIONING"
@@ -99,9 +110,9 @@ pub(crate) fn status_poll_interval(boot_wait_active: bool, status: &BoxStatus) -
             | "SHUTTING-DOWN"
     );
     if transitional || (state_upper == "RUNNING" && !status.sunshine_ready) {
-        FAST_POLL_INTERVAL
+        Some(FAST_POLL_INTERVAL)
     } else {
-        STEADY_POLL_INTERVAL
+        Some(STEADY_POLL_INTERVAL)
     }
 }
 
@@ -665,6 +676,7 @@ pub struct AppController {
     next_action_id: u64,
     active_action_id: Option<u64>,
     status_in_flight_gen: [Option<(u64, u64)>; 2],
+    consecutive_status_errors: u32,
     status_poll_timer: Timer,
     boot_elapsed_timer: Timer,
     checking_bootstrap: bool,
@@ -762,6 +774,7 @@ impl AppController {
             next_action_id: 0,
             active_action_id: None,
             status_in_flight_gen: [None, None],
+            consecutive_status_errors: 0,
             status_poll_timer: Timer::default(),
             boot_elapsed_timer: Timer::default(),
             checking_bootstrap: false,
@@ -2725,6 +2738,7 @@ impl AppController {
                 }
                 self.push_config_to_ui(ui);
                 self.update_setup_incomplete(ui);
+                self.schedule_status_poll_timer();
                 self.sync_region_model(ui);
                 self.sync_gpu_presets(ui);
                 self.sync_hero_metrics(ui);
@@ -2892,6 +2906,7 @@ impl AppController {
                 self.status = st;
                 self.status_synced = true;
                 self.status_target_generation = Some(target_generation);
+                self.consecutive_status_errors = 0;
                 self.update_running_since_for_active_target(ui);
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_hero_metrics(ui);
@@ -2917,6 +2932,7 @@ impl AppController {
                 if !self.is_current_status_event(provider, generation, target_generation) {
                     return logs_dirty;
                 }
+                self.consecutive_status_errors = self.consecutive_status_errors.saturating_add(1);
                 let msg = format!("{} status sync failed: {error}", provider.short_label());
                 let state = ui.global::<AppState>();
                 state.set_banner_ok(false);
@@ -3930,6 +3946,7 @@ impl AppController {
         self.status_target_generation = None;
         self.selected_vm_name = None;
         self.status = BoxStatus::default();
+        self.consecutive_status_errors = 0;
         self.stop_session_timer();
         self.quota_report = None;
         self.cloud_synced = false;
@@ -4032,6 +4049,7 @@ impl AppController {
         self.provider_generation = self.provider_generation.wrapping_add(1);
         self.target_generation = self.target_generation.wrapping_add(1);
         self.status_target_generation = None;
+        self.consecutive_status_errors = 0;
         self.status_synced = false;
         self.discovery_synced = false;
         self.cloud_syncing = true;
@@ -4102,7 +4120,7 @@ impl AppController {
     }
 
     fn request_status_poll(&mut self) {
-        if !self.backend_ok {
+        if !self.backend_ok || self.boot_wait_active {
             return;
         }
         let slot = self.provider.to_index() as usize;
@@ -4158,18 +4176,25 @@ impl AppController {
     }
 
     /// Schedules the dedicated adaptive status polling `slint::Timer` (5s in
-    /// transitional states / unready running VMs, 30s in steady states).
-    /// Independent of the 100ms event loop so it continues working when #39
-    /// removes the 100ms polling timer.
+    /// transitional states / unready running VMs, 30s in steady running state),
+    /// and stops it during boot waits, incomplete setup, idle states, or after
+    /// repeated status failures.
     fn schedule_status_poll_timer(&self) {
-        if !self.backend_ok {
+        if !self.backend_ok || self.consecutive_status_errors >= MAX_CONSECUTIVE_STATUS_ERRORS {
             self.status_poll_timer.stop();
             return;
         }
+        let Some(interval) = status_poll_interval(
+            self.boot_wait_active,
+            self.is_setup_incomplete(),
+            &self.status,
+        ) else {
+            self.status_poll_timer.stop();
+            return;
+        };
         let Some(ctrl_weak) = self.self_weak.clone() else {
             return;
         };
-        let interval = status_poll_interval(self.boot_wait_active, &self.status);
         self.status_poll_timer
             .start(TimerMode::SingleShot, interval, move || {
                 if let Some(ctrl_rc) = ctrl_weak.upgrade() {
@@ -8119,7 +8144,7 @@ impl AppController {
         }
     }
 
-    fn update_setup_incomplete(&self, ui: &AppWindow) {
+    fn is_setup_incomplete(&self) -> bool {
         let missing_tailscale_key = self
             .config
             .get("TAILSCALE_AUTH_KEY")
@@ -8139,8 +8164,12 @@ impl AppController {
             }
             Provider::Aws => !self.has_aws_credentials(),
         };
+        missing_cloud_creds || missing_tailscale_key
+    }
+
+    fn update_setup_incomplete(&self, ui: &AppWindow) {
         ui.global::<AppState>()
-            .set_setup_incomplete(missing_cloud_creds || missing_tailscale_key);
+            .set_setup_incomplete(self.is_setup_incomplete());
     }
 
     fn has_aws_credentials(&self) -> bool {
@@ -10506,12 +10535,20 @@ exit /b 0\r\n",
     #[test]
     fn adaptive_poll_interval_fast_for_transitional_and_unready_running() {
         let mut st = BoxStatus::default();
-        for state in ["PROVISIONING", "STAGING", "PENDING", "STARTING", "STOPPING"] {
+        for state in [
+            "PROVISIONING",
+            "STAGING",
+            "PENDING",
+            "STARTING",
+            "STOPPING",
+            "REPAIRING",
+            "SHUTTING-DOWN",
+        ] {
             st.state = state.into();
             st.sunshine_ready = false;
             assert_eq!(
-                status_poll_interval(false, &st),
-                Duration::from_secs(5),
+                status_poll_interval(false, false, &st),
+                Some(Duration::from_secs(5)),
                 "state {state} should use 5s fast polling"
             );
         }
@@ -10519,30 +10556,239 @@ exit /b 0\r\n",
         // Running but Sunshine not ready yet -> 5s fast polling
         st.state = "RUNNING".into();
         st.sunshine_ready = false;
-        assert_eq!(status_poll_interval(false, &st), Duration::from_secs(5));
+        assert_eq!(
+            status_poll_interval(false, false, &st),
+            Some(Duration::from_secs(5))
+        );
 
-        // Boot wait active -> 5s fast polling even if state is STOPPED
+        // Boot wait active -> paused (None) even when VM is RUNNING or STOPPED
+        assert_eq!(status_poll_interval(true, false, &st), None);
         st.state = "STOPPED".into();
-        assert_eq!(status_poll_interval(true, &st), Duration::from_secs(5));
+        assert_eq!(status_poll_interval(true, false, &st), None);
     }
 
     #[test]
-    fn adaptive_poll_interval_steady_for_idle_and_ready() {
+    fn adaptive_poll_interval_paused_for_idle_and_incomplete_setup_steady_for_ready() {
         let mut st = BoxStatus::default();
         for state in ["STOPPED", "TERMINATED", "NOT_FOUND", ""] {
             st.state = state.into();
             st.sunshine_ready = false;
             assert_eq!(
-                status_poll_interval(false, &st),
-                Duration::from_secs(30),
-                "state {state} should use 30s steady polling"
+                status_poll_interval(false, false, &st),
+                None,
+                "idle state {state:?} should pause polling"
             );
         }
 
         // Running AND Sunshine ready -> 30s steady polling
         st.state = "RUNNING".into();
         st.sunshine_ready = true;
-        assert_eq!(status_poll_interval(false, &st), Duration::from_secs(30));
+        assert_eq!(
+            status_poll_interval(false, false, &st),
+            Some(Duration::from_secs(30))
+        );
+
+        // Incomplete setup -> paused (None) even if status reports RUNNING or STARTING
+        assert_eq!(status_poll_interval(false, true, &st), None);
+        st.state = "STARTING".into();
+        st.sunshine_ready = false;
+        assert_eq!(status_poll_interval(false, true, &st), None);
+    }
+
+    #[test]
+    fn boot_wait_stops_status_poll_timer_and_skips_status_subprocess() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+            let ctrl = Rc::new(RefCell::new(new_test_controller()));
+            ctrl.borrow_mut().self_weak = Some(Rc::downgrade(&ctrl));
+            {
+                let mut c = ctrl.borrow_mut();
+                c.provider = Provider::Gcp;
+                c.config.insert("GCP_PROJECT".into(), "demo-proj".into());
+                c.config
+                    .insert("GCP_CREDENTIALS_FILE".into(), "/tmp/creds.json".into());
+                c.status.state = "RUNNING".into();
+                c.status.sunshine_ready = true;
+                c.schedule_status_poll_timer();
+                assert!(
+                    c.status_poll_timer.running(),
+                    "active RUNNING VM should arm status_poll_timer"
+                );
+            }
+
+            fake.clear_log();
+            {
+                let mut c = ctrl.borrow_mut();
+                c.reset_boot_stepper(&ui, true);
+                assert!(
+                    !c.status_poll_timer.running(),
+                    "boot wait must stop status_poll_timer"
+                );
+                c.request_status_poll();
+            }
+
+            std::thread::sleep(Duration::from_millis(120));
+            let cmds = fake.invocations();
+            assert!(
+                cmds.is_empty(),
+                "request_status_poll must not spawn status subprocess while boot_wait_active is true, got: {cmds:?}"
+            );
+
+            // Ending boot wait resumes timer for an active VM and allows status polling again.
+            {
+                let mut c = ctrl.borrow_mut();
+                c.reset_boot_stepper(&ui, false);
+                assert!(
+                    c.status_poll_timer.running(),
+                    "ending boot wait for RUNNING VM should re-arm status_poll_timer"
+                );
+                c.request_status_poll();
+            }
+            let _ = fake.wait_for_invocations(1, Duration::from_secs(10));
+            let cmds_after = fake.invocations();
+            assert!(
+                cmds_after.iter().any(|cmd| cmd == "gcp status --json"),
+                "ending boot wait should allow fresh status poll, got: {cmds_after:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn idle_status_loaded_stops_status_poll_timer() {
+        run_on_slint_thread(|ui| {
+            let ctrl = Rc::new(RefCell::new(new_test_controller()));
+            ctrl.borrow_mut().self_weak = Some(Rc::downgrade(&ctrl));
+            {
+                let mut c = ctrl.borrow_mut();
+                c.provider = Provider::Gcp;
+                c.config.insert("GCP_PROJECT".into(), "demo-proj".into());
+                c.config
+                    .insert("GCP_CREDENTIALS_FILE".into(), "/tmp/creds.json".into());
+                c.status.state = "RUNNING".into();
+                c.status.sunshine_ready = true;
+                c.schedule_status_poll_timer();
+                assert!(c.status_poll_timer.running());
+            }
+
+            for idle_state in ["STOPPED", "TERMINATED", "NOT_FOUND", ""] {
+                let mut c = ctrl.borrow_mut();
+                c.status.state = "RUNNING".into();
+                c.status.sunshine_ready = true;
+                c.schedule_status_poll_timer();
+                assert!(c.status_poll_timer.running());
+
+                let gen = c.provider_generation;
+                let provider = c.provider;
+                let _ = c.tx.send(BackendEvent::StatusLoaded {
+                    provider,
+                    generation: gen,
+                    status: BoxStatus {
+                        exists: idle_state == "STOPPED",
+                        state: idle_state.into(),
+                        ..Default::default()
+                    },
+                });
+                c.poll_events(&ui);
+                assert!(
+                    !c.status_poll_timer.running(),
+                    "StatusLoaded with idle state {idle_state:?} must stop status_poll_timer"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn status_error_pauses_on_incomplete_setup_and_consecutive_failures_and_resets() {
+        run_on_slint_thread(|ui| {
+            let _fake = FakeBackend::new();
+            let ctrl = Rc::new(RefCell::new(new_test_controller()));
+            ctrl.borrow_mut().self_weak = Some(Rc::downgrade(&ctrl));
+
+            // 1. Incomplete setup: StatusError immediately keeps status_poll_timer stopped.
+            {
+                let mut c = ctrl.borrow_mut();
+                c.provider = Provider::Gcp;
+                c.status.state = "RUNNING".into();
+                c.status.sunshine_ready = true;
+                let gen = c.provider_generation;
+                let _ = c.tx.send(BackendEvent::StatusError {
+                    provider: Provider::Gcp,
+                    generation: gen,
+                    error: "missing project".into(),
+                });
+                c.poll_events(&ui);
+                assert_eq!(c.consecutive_status_errors, 1);
+                assert!(
+                    !c.status_poll_timer.running(),
+                    "StatusError with incomplete setup must keep status_poll_timer stopped"
+                );
+            }
+
+            // 2. Complete setup with RUNNING VM: pauses after MAX_CONSECUTIVE_STATUS_ERRORS.
+            {
+                let mut c = ctrl.borrow_mut();
+                c.config.insert("GCP_PROJECT".into(), "demo-proj".into());
+                c.config
+                    .insert("GCP_CREDENTIALS_FILE".into(), "/tmp/creds.json".into());
+                c.consecutive_status_errors = 0;
+                c.status.state = "RUNNING".into();
+                c.status.sunshine_ready = true;
+                c.schedule_status_poll_timer();
+                assert!(c.status_poll_timer.running());
+
+                for attempt in 1..MAX_CONSECUTIVE_STATUS_ERRORS {
+                    let gen = c.provider_generation;
+                    let _ = c.tx.send(BackendEvent::StatusError {
+                        provider: Provider::Gcp,
+                        generation: gen,
+                        error: format!("transient error {attempt}"),
+                    });
+                    c.poll_events(&ui);
+                    assert_eq!(c.consecutive_status_errors, attempt);
+                    assert!(
+                        c.status_poll_timer.running(),
+                        "timer should remain armed before reaching {MAX_CONSECUTIVE_STATUS_ERRORS} consecutive errors"
+                    );
+                }
+
+                let gen = c.provider_generation;
+                let _ = c.tx.send(BackendEvent::StatusError {
+                    provider: Provider::Gcp,
+                    generation: gen,
+                    error: "final error".into(),
+                });
+                c.poll_events(&ui);
+                assert_eq!(c.consecutive_status_errors, MAX_CONSECUTIVE_STATUS_ERRORS);
+                assert!(
+                    !c.status_poll_timer.running(),
+                    "timer must stop after {MAX_CONSECUTIVE_STATUS_ERRORS} consecutive StatusError events"
+                );
+
+                // 3. StatusLoaded resets the consecutive error counter and re-arms for RUNNING VM.
+                let gen = c.provider_generation;
+                let _ = c.tx.send(BackendEvent::StatusLoaded {
+                    provider: Provider::Gcp,
+                    generation: gen,
+                    status: BoxStatus {
+                        exists: true,
+                        state: "RUNNING".into(),
+                        sunshine_ready: true,
+                        ..Default::default()
+                    },
+                });
+                c.poll_events(&ui);
+                assert_eq!(c.consecutive_status_errors, 0);
+                assert!(
+                    c.status_poll_timer.running(),
+                    "StatusLoaded for RUNNING VM should reset errors and re-arm timer"
+                );
+
+                // 4. Manual refresh_all also resets the consecutive error counter.
+                c.consecutive_status_errors = MAX_CONSECUTIVE_STATUS_ERRORS;
+                c.refresh_all(&ui);
+                assert_eq!(c.consecutive_status_errors, 0);
+            }
+        });
     }
 
     #[test]
