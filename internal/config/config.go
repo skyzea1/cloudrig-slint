@@ -5,9 +5,13 @@ package config
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
+	"math"
 	"math/big"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -19,14 +23,17 @@ import (
 	_ "time/tzdata"
 )
 
-// Safe bounds for dynamic display matching.
+// Safe bounds for dynamic display matching and streaming bitrate.
 const (
-	MinResWidth  = 640
-	MaxResWidth  = 7680
-	MinResHeight = 480
-	MaxResHeight = 4320
-	MinGameFPS   = 24
-	MaxGameFPS   = 240
+	MinResWidth            = 640
+	MaxResWidth            = 7680
+	MinResHeight           = 480
+	MaxResHeight           = 4320
+	MinGameFPS             = 24
+	MaxGameFPS             = 240
+	MinGameBitrateKbps     = 500
+	MaxGameBitrateKbps     = 150000
+	DefaultGameBitrateKbps = 20000
 )
 
 // Setting describes one configurable key in .env.
@@ -92,14 +99,17 @@ var Registry = []Setting{
 	{Key: "SUNSHINE_USER", Kind: "text", Default: "cloudrig", Label: "Sunshine Username", Group: "Streaming", Note: "Username for Sunshine web UI."},
 	{Key: "SUNSHINE_PASS", Kind: "secret", Default: "", Label: "Sunshine Password", Group: "Streaming", Note: "Password for Sunshine web UI (auto-generated on first VM creation if empty)."},
 	{Key: "GAME_RES", Kind: "text", Default: "1920x1080", Label: "Moonlight Resolution", Group: "Streaming", Note: "Stream resolution passed to Moonlight (auto to match client monitor, or <width>x<height> e.g. 1920x1080, 3440x1440)."},
-	{Key: "GAME_FPS", Kind: "number", Default: "60", Rule: "24-240", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate (24-240 FPS)."},
-	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
+	{Key: "GAME_FPS", Kind: "text", Default: "60", Rule: "24-240", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate (auto to match client monitor refresh rate, or 24-240 FPS)."},
+	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500-150000", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
 	{Key: "GAME_DISPLAY_MODE", Kind: "choice", Default: "fullscreen", Rule: "fullscreen,borderless,windowed", Label: "Moonlight Display Mode", Group: "Streaming", Note: "Window mode passed to Moonlight (fullscreen, borderless, or windowed)."},
 	{Key: "GAME_VIDEO_CODEC", Kind: "choice", Default: "auto", Rule: "auto,H.264,HEVC,AV1", Label: "Moonlight Video Codec", Group: "Streaming", Note: "Preferred video codec (auto, H.264, HEVC, or AV1 on L4/Ada GPUs)."},
 	{Key: "GAME_PERF_OVERLAY", Kind: "choice", Default: "0", Rule: "0,1", Label: "Performance Overlay", Group: "Streaming", Note: "1 = show live FPS, bitrate, and decode latency overlay inside Moonlight."},
 	{Key: "GAME_AUTO_STOP_ON_EXIT", Kind: "choice", Default: "1", Rule: "1,0", Label: "Auto-Stop on Moonlight Exit", Group: "Guards", Note: "1 = automatically stop cloud VM as soon as you close Moonlight (Layer 1 billing guard)."},
 	{Key: "GAME_IDLE_MIN", Kind: "number", Default: "15", Rule: "5", Label: "Auto-Stop Idle (min)", Group: "Guards", Note: "Power off VM automatically after N idle minutes."},
 	{Key: "GAME_MAX_SESSION_HOURS", Kind: "number", Default: "6", Rule: "0", Label: "Max Session (hours)", Group: "Guards", Note: "Hard session cap before forced shutdown (0 disables)."},
+	{Key: "MONTHLY_BUDGET_USD", Kind: "number", Default: "0", Rule: "0", Label: "Monthly Budget Cap (USD)", Group: "Guards", Note: "Client-side monthly cloud spend cap in USD (0 disables). Blocks new launches once exceeded unless overridden."},
+	{Key: "SESSION_BUDGET_USD", Kind: "number", Default: "0", Rule: "0", Label: "Session Budget Cap (USD)", Group: "Guards", Note: "Client-side single-session spend cap in USD (0 disables). Automatically stops the VM when reached."},
+	{Key: "BUDGET_ALERT_PCT", Kind: "number", Default: "80", Rule: "0-100", Label: "Budget Alert Threshold (%)", Group: "Guards", Note: "Warn when monthly or session spend reaches this percentage of the cap (0 disables, 1-100)."},
 }
 
 // Env holds resolved key/value configuration.
@@ -111,25 +121,64 @@ type Env struct {
 
 var executablePathFunc = os.Executable
 
-// DefaultEnvPath returns the .env path (CLOUDRIG_ENV, or cwd .env, or alongside binary).
+// DefaultEnvPath returns the absolute .env path using the shared CloudRig precedence:
+//  1. CLOUDRIG_ENV when set and non-empty after trimming whitespace.
+//  2. <exe_dir>/.env when <exe_dir>/.env or <exe_dir>/.portable exists and
+//     <exe_dir> is not inside cloudrig/bin (extracted backend cache).
+//  3. Per-user OS config directory (e.g. %APPDATA%\CloudRig\.env on Windows).
 func DefaultEnvPath() string {
-	if p := os.Getenv("CLOUDRIG_ENV"); p != "" {
-		return p
+	exePath, _ := executablePathFunc()
+	cfgDir, _ := os.UserConfigDir()
+	return resolveEnvPath(os.Getenv("CLOUDRIG_ENV"), exePath, cfgDir)
+}
+
+func resolveEnvPath(overrideEnv, exePath, userConfigDir string) string {
+	if p := strings.TrimSpace(overrideEnv); p != "" {
+		return toAbsolutePath(p)
 	}
-	if _, err := os.Stat(".env"); err == nil {
-		return ".env"
-	}
-	if exe, err := executablePathFunc(); err == nil {
-		dir := filepath.Dir(exe)
-		// Avoid storing .env inside the auto-extracted %LocalAppData%\CloudRig\bin cache
-		if !strings.Contains(strings.ToLower(dir), filepath.Join("cloudrig", "bin")) {
+	if strings.TrimSpace(exePath) != "" {
+		dir := filepath.Dir(exePath)
+		if !isExtractedBackendDir(dir) {
 			candidate := filepath.Join(dir, ".env")
-			if _, err := os.Stat(candidate); err == nil {
-				return candidate
+			portableMarker := filepath.Join(dir, ".portable")
+			if isRegularFile(candidate) || isRegularFile(portableMarker) {
+				return toAbsolutePath(candidate)
 			}
 		}
 	}
-	return ".env"
+	if cfgDir := strings.TrimSpace(userConfigDir); cfgDir != "" {
+		return toAbsolutePath(filepath.Join(cfgDir, "CloudRig", ".env"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return toAbsolutePath(filepath.Join(home, ".cloudrig", ".env"))
+	}
+	return toAbsolutePath(filepath.Join("CloudRig", ".env"))
+}
+
+func isExtractedBackendDir(dir string) bool {
+	normalized := strings.ReplaceAll(strings.ToLower(dir), "\\", "/")
+	parts := strings.Split(normalized, "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] == "cloudrig" && parts[i+1] == "bin" {
+			return true
+		}
+	}
+	return false
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func toAbsolutePath(p string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return filepath.Clean(p)
 }
 
 // Load reads defaults, then .env, then process environment overrides.
@@ -153,7 +202,7 @@ func Load(path string) *Env {
 				continue
 			}
 			k = strings.TrimSpace(k)
-			v = strings.Trim(strings.TrimSpace(v), `"'`)
+			v = parseEnvValue(v)
 			vals[k] = v
 		}
 		_ = sc.Err()
@@ -182,6 +231,64 @@ func LoadValidated(path string) (*Env, error) {
 	return env, nil
 }
 
+// KeysForGroups returns the sorted, deduplicated Registry keys belonging to any
+// of the specified setting groups.
+func KeysForGroups(groups ...string) []string {
+	if len(groups) == 0 {
+		return nil
+	}
+	groupSet := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		if trimmed := strings.TrimSpace(g); trimmed != "" {
+			groupSet[trimmed] = true
+		}
+	}
+	var keys []string
+	seen := make(map[string]bool)
+	for _, s := range Registry {
+		if groupSet[s.Group] && !seen[s.Key] {
+			seen[s.Key] = true
+			keys = append(keys, s.Key)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// ValidateKeys checks only the specified keys in Env and returns an actionable
+// error without leaking secret values.
+func (e *Env) ValidateKeys(keys ...string) error {
+	if e == nil || len(keys) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(keys))
+	unique := make([]string, 0, len(keys))
+	for _, raw := range keys {
+		k := strings.ToUpper(strings.TrimSpace(raw))
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		unique = append(unique, k)
+	}
+	slices.Sort(unique)
+	var errs []string
+	for _, k := range unique {
+		if msg := Validate(k, e.Values[k]); msg != "" {
+			errs = append(errs, fmt.Sprintf("%s: %s", k, msg))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// ValidateGroups checks all Registry keys belonging to the specified groups in Env.
+func (e *Env) ValidateGroups(groups ...string) error {
+	return e.ValidateKeys(KeysForGroups(groups...)...)
+}
+
 // Validate checks all settings in Env and returns an actionable error without
 // leaking secret values.
 func (e *Env) Validate() error {
@@ -206,6 +313,15 @@ func (e *Env) Get(key string) string {
 func (e *Env) GetInt(key string, fallback int) int {
 	v, err := strconv.Atoi(strings.TrimSpace(e.Values[key]))
 	if err != nil {
+		return fallback
+	}
+	return v
+}
+
+// GetFloat returns a finite floating-point setting or fallback.
+func (e *Env) GetFloat(key string, fallback float64) float64 {
+	v, err := strconv.ParseFloat(strings.TrimSpace(e.Values[key]), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return fallback
 	}
 	return v
@@ -250,10 +366,15 @@ func (e *Env) Save() error {
 		if hasControlChar(v) {
 			return fmt.Errorf("invalid config value for %s: must not contain control characters or newlines", k)
 		}
-		fmt.Fprintf(&b, "%s=%s\n", k, v)
+		fmt.Fprintf(&b, "%s=%s\n", k, formatEnvValue(v))
 	}
 
 	dir := filepath.Dir(e.Path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create config directory %q: %w", dir, err)
+		}
+	}
 	tmp, err := os.CreateTemp(dir, ".env.*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp config file: %w", err)
@@ -296,6 +417,70 @@ func (e *Env) Save() error {
 	}
 	cleanup = false
 	return nil
+}
+
+func needsEnvQuoting(v string) bool {
+	if v == "" {
+		return false
+	}
+	if strings.TrimSpace(v) != v {
+		return true
+	}
+	return strings.ContainsAny(v, `"'\#`)
+}
+
+func formatEnvValue(v string) string {
+	if !needsEnvQuoting(v) {
+		return v
+	}
+	var b strings.Builder
+	b.Grow(len(v) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(v); i++ {
+		switch v[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		default:
+			b.WriteByte(v[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func parseEnvValue(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 2 {
+		return trimmed
+	}
+	quote := trimmed[0]
+	if quote == '\'' && trimmed[len(trimmed)-1] == '\'' {
+		return trimmed[1 : len(trimmed)-1]
+	}
+	if quote == '"' && trimmed[len(trimmed)-1] == '"' {
+		inner := trimmed[1 : len(trimmed)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				switch inner[i+1] {
+				case '\\':
+					b.WriteByte('\\')
+					i++
+					continue
+				case '"':
+					b.WriteByte('"')
+					i++
+					continue
+				}
+			}
+			b.WriteByte(inner[i])
+		}
+		return b.String()
+	}
+	return trimmed
 }
 
 // ParseResolution parses and validates a strict <width>x<height> string
@@ -354,6 +539,19 @@ func SanitizeFPS(raw string, fallback int) int {
 	return n
 }
 
+// SanitizeBitrateKbps returns a validated bitrate in [MinGameBitrateKbps, MaxGameBitrateKbps], or fallback.
+func SanitizeBitrateKbps(raw string, fallback int) int {
+	s := strings.TrimSpace(raw)
+	if !isASCIIUnsignedInt(s) {
+		return fallback
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < MinGameBitrateKbps || n > MaxGameBitrateKbps {
+		return fallback
+	}
+	return n
+}
+
 // IsSecretKey reports whether key is registered as a secret setting in Registry.
 func IsSecretKey(key string) bool {
 	norm := strings.ToUpper(strings.TrimSpace(key))
@@ -397,6 +595,75 @@ func isValidHostOrIP(host string) bool {
 	return len(host) <= 253 && reHostname.MatchString(host)
 }
 
+const (
+	defaultTailscaleHostname = "cloudrig-box"
+	maxTailscaleLabelLen     = 63
+	tailscaleHashSuffixLen   = 8
+)
+
+func sanitizeTailscaleLabel(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	lastHyphen := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			lastHyphen = false
+		} else if b.Len() > 0 && !lastHyphen {
+			b.WriteByte('-')
+			lastHyphen = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// DeriveTailscaleHostname derives a deterministic, RFC 1123 and GCP-label-safe
+// Tailscale hostname (1-63 chars, lowercase ASCII [a-z0-9-], no leading/trailing
+// hyphens) for a VM by combining the sanitized TAILSCALE_HOSTNAME prefix with
+// the cloud VM name. When the combined label exceeds 63 characters, it truncates
+// and appends a deterministic 8-hex-character SHA-256 suffix.
+func DeriveTailscaleHostname(prefix, vmName string) string {
+	cleanPrefix := sanitizeTailscaleLabel(prefix)
+	if cleanPrefix == "" {
+		cleanPrefix = defaultTailscaleHostname
+	}
+	rawVM := strings.TrimSpace(vmName)
+	cleanVM := sanitizeTailscaleLabel(rawVM)
+
+	shortHash := func() string {
+		sum := sha256.Sum256([]byte(strings.TrimSpace(prefix) + "\x00" + rawVM))
+		return hex.EncodeToString(sum[:])[:tailscaleHashSuffixLen]
+	}
+
+	var combined string
+	switch {
+	case rawVM == "":
+		combined = cleanPrefix
+	case cleanVM == "":
+		combined = cleanPrefix + "-" + shortHash()
+	case cleanVM == cleanPrefix:
+		combined = cleanPrefix
+	default:
+		combined = cleanPrefix + "-" + cleanVM
+	}
+
+	if len(combined) <= maxTailscaleLabelLen {
+		return combined
+	}
+
+	suffix := shortHash()
+	maxBase := maxTailscaleLabelLen - 1 - len(suffix)
+	base := strings.TrimRight(combined[:maxBase], "-")
+	if base == "" {
+		base = "vm"
+	}
+	return base + "-" + suffix
+}
+
 // Validate checks a value against Registry rules and rejects newline/control-character
 // injection, leading-dash flags, path-traversal/URL-control characters in GCP identifiers,
 // and malformed identifiers/hostnames without echoing secret values.
@@ -416,10 +683,46 @@ func Validate(key, value string) string {
 			return fmt.Sprintf("must be 'auto' or <width>x<height> between %dx%d and %dx%d", MinResWidth, MinResHeight, MaxResWidth, MaxResHeight)
 		}
 		return ""
-	case "GCP_DAILY_STOP_CRON", "AWS_DAILY_STOP_CRON":
+	case "GAME_FPS":
+		if strings.EqualFold(value, "auto") {
+			return ""
+		}
+		if !isASCIIUnsignedInt(value) {
+			return fmt.Sprintf("must be 'auto' or a whole number between %d and %d", MinGameFPS, MaxGameFPS)
+		}
+		n, err := strconv.Atoi(value)
+		if err != nil || n < MinGameFPS || n > MaxGameFPS {
+			return fmt.Sprintf("must be 'auto' or a whole number between %d and %d", MinGameFPS, MaxGameFPS)
+		}
+		return ""
+	case "GCP_DAILY_STOP_CRON":
+		if strings.TrimSpace(value) == "" {
+			return ""
+		}
 		return ValidateCron(value)
+	case "AWS_DAILY_STOP_CRON":
+		if strings.TrimSpace(value) == "" {
+			return ""
+		}
+		return ValidateAWSCron(value)
 	case "GCP_TIMEZONE", "AWS_TIMEZONE":
+		if strings.TrimSpace(value) == "" {
+			return ""
+		}
 		return ValidateTimezone(value)
+	case "MONTHLY_BUDGET_USD", "SESSION_BUDGET_USD":
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			return "must be a non-negative number (0 disables)"
+		}
+		f, err := strconv.ParseFloat(trimmed, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return "must be a valid number (0 disables)"
+		}
+		if f < 0 {
+			return "must be 0 or greater"
+		}
+		return ""
 	}
 	for _, s := range Registry {
 		if s.Key != key {
@@ -485,6 +788,8 @@ func validateKeySpecific(key, value string) string {
 		if !isValidHostOrIP(value) {
 			return "must be a valid hostname or IP address"
 		}
+	case "OWN_MAC":
+		return ValidateMAC(value)
 	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME":
 		if key == "GCP_ZONE" && strings.EqualFold(value, "any") {
 			return ""
@@ -499,6 +804,19 @@ func validateKeySpecific(key, value string) string {
 		if strings.HasPrefix(value, "-") {
 			return "must not start with '-'"
 		}
+	}
+	return ""
+}
+
+// ValidateMAC validates an optional 6-byte Ethernet MAC address for Wake-on-LAN.
+// Empty values are allowed because Wake-on-LAN is optional.
+func ValidateMAC(mac string) string {
+	if mac == "" {
+		return ""
+	}
+	hw, err := net.ParseMAC(mac)
+	if err != nil || len(hw) != 6 {
+		return "must be a valid 6-byte Ethernet MAC address (e.g. AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF)"
 	}
 	return ""
 }
@@ -525,6 +843,19 @@ func ValidateCron(expr string) string {
 		if msg := validateCronField(field, specs[i].min, specs[i].max); msg != "" {
 			return fmt.Sprintf("invalid %s field %q: %s", specs[i].name, field, msg)
 		}
+	}
+	return ""
+}
+
+// ValidateAWSCron validates a 5-field cron expression for AWS EventBridge Scheduler,
+// which requires either day-of-month or day-of-week to be '*'.
+func ValidateAWSCron(expr string) string {
+	if msg := ValidateCron(expr); msg != "" {
+		return msg
+	}
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if fields[2] != "*" && fields[4] != "*" {
+		return "AWS EventBridge Scheduler requires either day-of-month or day-of-week to be '*'"
 	}
 	return ""
 }

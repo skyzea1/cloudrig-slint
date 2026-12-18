@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit, CalloutBanner } from "../components.slint";
 
 export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -276,18 +276,26 @@ export component ConfigTab inherits VerticalLayout {
                 }
                 LabeledLineEdit {
                     label: "Windows Admin Password";
-                    hint: "Windows Administrator login password (defaults to your Sunshine password).";
+                    hint: "Windows Administrator login password (CloudRig auto-generates an independent password when empty).";
                     label-width: 220px;
                     label-color: Theme.text-primary;
-                    placeholder-text: "Defaults to your Sunshine password if empty";
+                    placeholder-text: "Auto-generated independently if empty";
                     input-type: AppState.show-win-password ? InputType.text : InputType.password;
                     text <=> AppState.win-password;
                     edited => { AppState.windows-dirty = true; }
 
                     ActionButton {
                         text: AppState.show-win-password ? "Hide" : "Show";
+                        accessible-name: AppState.show-win-password ? "Hide Windows Admin Password" : "Show Windows Admin Password";
                         compact: true;
                         clicked => { AppState.show-win-password = !AppState.show-win-password; }
+                    }
+                    ActionButton {
+                        text: "Copy";
+                        accessible-name: "Copy Windows Admin Password";
+                        compact: true;
+                        enabled: AppState.win-password != "";
+                        clicked => { AppLogic.copy-win-password(); }
                     }
                 }
             }
@@ -339,14 +347,29 @@ export component ConfigTab inherits VerticalLayout {
                     text <=> AppState.own-host;
                     edited => { AppState.own-dirty = true; }
                 }
-                LabeledLineEdit {
-                    label: "Wake-on-LAN MAC";
-                    hint: "Optional Ethernet MAC address to wake a sleeping PC on LAN.";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
-                    text <=> AppState.own-mac;
-                    edited => { AppState.own-dirty = true; }
+                VerticalLayout {
+                    spacing: 4px;
+
+                    LabeledLineEdit {
+                        label: "Wake-on-LAN MAC";
+                        hint: "Optional Ethernet MAC address to wake a sleeping PC on the same local network (e.g. AA:BB:CC:DD:EE:FF).";
+                        label-width: 220px;
+                        label-color: Theme.text-primary;
+                        placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
+                        text <=> AppState.own-mac;
+                        edited => {
+                            AppState.own-dirty = true;
+                            AppLogic.validate-own-mac();
+                        }
+                    }
+
+                    if AppState.own-mac-error != "" : Text {
+                        text: AppState.own-mac-error;
+                        color: Theme.accent-red;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
                 }
             }
         }
@@ -412,9 +435,42 @@ export component ConfigTab inherits VerticalLayout {
                     text <=> AppState.tailscale-hostname;
                     edited => { AppState.streaming-dirty = true; }
                 }
+                LabeledLineEdit {
+                    label: "Sunshine Username";
+                    hint: "Username for the Sunshine web UI (port 47990) and Moonlight pairing (default: cloudrig).";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "cloudrig";
+                    text <=> AppState.sunshine-user;
+                    edited => { AppState.streaming-dirty = true; }
+                }
+                LabeledLineEdit {
+                    label: "Sunshine Password";
+                    hint: "Password for the Sunshine web UI and Moonlight pairing (CloudRig auto-generates one when empty).";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "Auto-generated on VM creation if empty";
+                    input-type: AppState.show-sunshine-pass ? InputType.text : InputType.password;
+                    text <=> AppState.sunshine-pass;
+                    edited => { AppState.streaming-dirty = true; }
+
+                    ActionButton {
+                        text: AppState.show-sunshine-pass ? "Hide" : "Show";
+                        accessible-name: AppState.show-sunshine-pass ? "Hide Sunshine Password" : "Show Sunshine Password";
+                        compact: true;
+                        clicked => { AppState.show-sunshine-pass = !AppState.show-sunshine-pass; }
+                    }
+                    ActionButton {
+                        text: "Copy";
+                        accessible-name: "Copy Sunshine Password";
+                        compact: true;
+                        enabled: AppState.sunshine-pass != "";
+                        clicked => { AppLogic.copy-sunshine-password(); }
+                    }
+                }
                 LabeledComboBox {
                     label: "Resolution";
-                    hint: "Output stream resolution passed to Moonlight (Auto matches your local monitor, or choose a preset/Custom).";
+                    hint: "Matches your local monitor resolution without overriding Frame Rate.";
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     model: [
@@ -438,19 +494,27 @@ export component ConfigTab inherits VerticalLayout {
                         input-width: 150px;
                         placeholder-text: "e.g. 1920x1200";
                         text <=> AppState.game-res;
-                        edited => { AppState.streaming-dirty = true; }
+                        edited => { AppState.streaming-dirty = true; AppLogic.update-display-preview(); }
                     }
                 }
                 LabeledComboBox {
                     label: "Frame Rate (FPS)";
-                    hint: "Target stream frame rate; match your monitor refresh rate.";
+                    hint: "Choose Auto (Match Client) to match monitor refresh rate, or lock an explicit FPS cap.";
                     label-width: 220px;
                     label-color: Theme.text-primary;
-                    model: ["30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "Custom"];
+                    model: [
+                        "Auto (Match Client)",
+                        "30 FPS",
+                        "60 FPS",
+                        "90 FPS",
+                        "120 FPS",
+                        "144 FPS",
+                        "Custom"
+                    ];
                     current-index <=> AppState.game-fps-index;
                     selected => { AppState.streaming-dirty = true; AppLogic.select-game-fps(self.current-index); }
 
-                    if AppState.game-fps-index == 5 : LabeledLineEdit {
+                    if AppState.game-fps-index == 6 : LabeledLineEdit {
                         label: "Custom Frame Rate (FPS)";
                         hide-visual-label: true;
                         hint: "Custom target stream frame rate in frames per second, e.g. 75.";
@@ -458,7 +522,64 @@ export component ConfigTab inherits VerticalLayout {
                         input-width: 110px;
                         placeholder-text: "e.g. 75";
                         text <=> AppState.game-fps;
-                        edited => { AppState.streaming-dirty = true; }
+                        edited => { AppState.streaming-dirty = true; AppLogic.update-display-preview(); }
+                    }
+                }
+                // Inline display detection & launch target summary strip
+                HorizontalLayout {
+                    spacing: Theme.space-md;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 220px;
+                        horizontal-stretch: 0;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        background: Theme.bg-input;
+                        border-color: Theme.border-subtle;
+                        border-width: 1px;
+                        border-radius: Theme.radius-sm;
+
+                        HorizontalLayout {
+                            padding-left: Theme.space-md;
+                            padding-right: Theme.space-sm;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: Theme.space-sm;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                spacing: Theme.space-sm;
+                                alignment: start;
+
+                                Text {
+                                    text: "ⓘ";
+                                    color: Theme.accent-sky;
+                                    font-size: Theme.font-sm;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "Local Monitor: " + AppState.detected-display-text + "  •  Launch Target: " + AppState.effective-launch-target-text;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-xs;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            ActionButton {
+                                text: "Re-detect";
+                                accessible-name: "Re-detect local monitor display";
+                                variant: "ghost";
+                                compact: true;
+                                clicked => { AppLogic.redetect-display(); }
+                            }
+                        }
                     }
                 }
                 LabeledComboBox {
@@ -559,17 +680,21 @@ export component ConfigTab inherits VerticalLayout {
                         bg: Theme.accent-amber-soft;
                     }
                     StatusPill {
-                        text: AppState.update-status-level == "ok" ? "Connected"
-                            : AppState.update-status-level == "error" ? "Auth Error"
-                            : AppState.update-status-level == "warn" ? "Token Needed"
+                        text: AppState.github-auth-status == "connected" ? "Connected"
+                            : AppState.github-auth-status == "auth-error" ? "Auth Error"
+                            : AppState.github-auth-status == "rate-limited" ? "Rate Limited"
+                            : AppState.github-auth-status == "token-needed" ? "Token Needed"
+                            : AppState.github-auth-status == "offline" ? "Offline"
                             : "Checking...";
-                        accent: AppState.update-status-level == "ok" ? Theme.accent-green
-                            : AppState.update-status-level == "error" ? Theme.accent-red
-                            : AppState.update-status-level == "warn" ? Theme.accent-amber
+                        accent: AppState.github-auth-status == "connected" ? Theme.accent-green
+                            : AppState.github-auth-status == "auth-error" ? Theme.accent-red
+                            : (AppState.github-auth-status == "rate-limited" || AppState.github-auth-status == "token-needed") ? Theme.accent-amber
+                            : AppState.github-auth-status == "offline" ? Theme.text-muted
                             : Theme.accent-sky;
-                        bg: AppState.update-status-level == "ok" ? Theme.accent-green-soft
-                            : AppState.update-status-level == "error" ? Theme.accent-red-soft
-                            : AppState.update-status-level == "warn" ? Theme.accent-amber-soft
+                        bg: AppState.github-auth-status == "connected" ? Theme.accent-green-soft
+                            : AppState.github-auth-status == "auth-error" ? Theme.accent-red-soft
+                            : (AppState.github-auth-status == "rate-limited" || AppState.github-auth-status == "token-needed") ? Theme.accent-amber-soft
+                            : AppState.github-auth-status == "offline" ? Theme.bg-input
                             : Theme.accent-sky-soft;
                     }
                 }
@@ -607,10 +732,10 @@ export component ConfigTab inherits VerticalLayout {
             }
 
             Text {
-                text: AppState.update-status-text;
-                color: AppState.update-status-level == "ok" ? Theme.accent-green
-                    : AppState.update-status-level == "error" ? Theme.accent-red
-                    : AppState.update-status-level == "warn" ? Theme.accent-amber
+                text: AppState.github-auth-text;
+                color: AppState.github-auth-status == "connected" ? Theme.accent-green
+                    : AppState.github-auth-status == "auth-error" ? Theme.accent-red
+                    : (AppState.github-auth-status == "rate-limited" || AppState.github-auth-status == "token-needed") ? Theme.accent-amber
                     : Theme.text-muted;
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
@@ -678,7 +803,20 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            Text {
+            if AppState.update-failed : CalloutBanner {
+                message: AppState.update-failure-text != "" ? AppState.update-failure-text : AppState.update-status-text;
+                primary-action-label: "Retry Update";
+                action-label: "Open Releases";
+                actions-enabled: !AppState.updating;
+                show-alert-icon: true;
+                accent: Theme.accent-red;
+                text-color: #FFDAD6;
+                bg: Theme.accent-red-soft;
+                primary-action-clicked => { AppLogic.start-update(); }
+                action-clicked => { AppLogic.open-releases(); }
+            }
+
+            if !AppState.update-failed : Text {
                 text: AppState.update-status-text;
                 color: AppState.update-status-level == "ok" ? Theme.accent-green
                     : AppState.update-status-level == "error" ? Theme.accent-red
@@ -735,7 +873,7 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            if AppState.update-available : HorizontalLayout {
+            if AppState.update-action-mode == "one-click" && !AppState.update-failed : HorizontalLayout {
                 alignment: start;
                 ActionButton {
                     text: AppState.updating
@@ -744,6 +882,26 @@ export component ConfigTab inherits VerticalLayout {
                     variant: "success";
                     enabled: !AppState.updating;
                     clicked => { AppLogic.start-update(); }
+                }
+            }
+
+            if AppState.update-action-mode == "manual" : HorizontalLayout {
+                alignment: start;
+                spacing: Theme.space-md;
+
+                ActionButton {
+                    text: "Download Manually";
+                    variant: "secondary";
+                    clicked => { AppLogic.open-releases(); }
+                }
+
+                if AppState.update-manual-reason != "" : Text {
+                    text: AppState.update-manual-reason;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
                 }
             }
         }
@@ -770,17 +928,32 @@ export component ConfigTab inherits VerticalLayout {
 
                 HorizontalLayout {
                     alignment: space-between;
+                    spacing: 8px;
                     Text {
                         text: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
                         color: Theme.accent-sky;
                         font-size: Theme.font-xs;
                         font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
                     }
-                    Text {
-                        text: "\{AppState.dep-install-percent}%";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                        font-weight: 700;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Text {
+                            text: "\{AppState.dep-install-percent}%";
+                            color: Theme.accent-sky;
+                            font-size: Theme.font-xs;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        ActionButton {
+                            text: "Cancel";
+                            variant: "secondary";
+                            compact: true;
+                            clicked => { AppLogic.cancel-dep-install(); }
+                        }
                     }
                 }
 
@@ -842,7 +1015,7 @@ export component ConfigTab inherits VerticalLayout {
                                 : (d.broken ? "Reinstall" : "Install (winget)");
                             variant: d.broken ? "primary" : "secondary";
                             compact: true;
-                            enabled: !AppState.busy && !AppState.dep-installing;
+                            enabled: !AppState.dep-installing;
                             clicked => { AppLogic.install-dep(d.winget-id, d.name, d.broken); }
                         }
                     }
@@ -894,13 +1067,15 @@ export component ConfigSaveBar inherits Rectangle {
             ActionButton {
                 text: "Discard";
                 variant: "secondary";
-                enabled: !AppState.busy;
+                enabled: !AppState.saving-config;
                 clicked => { AppLogic.discard-unsaved-changes(); }
             }
             ActionButton {
                 text: "Save Changes";
                 variant: "primary";
-                enabled: !AppState.busy;
+                enabled: !AppState.saving-config && !(AppState.active-tab == 3 && AppState.safety-has-errors);
+                loading: AppState.saving-config;
+                loading-text: "Saving...";
                 clicked => { AppLogic.save-all-settings(); }
             }
         }

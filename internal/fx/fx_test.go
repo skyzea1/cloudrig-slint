@@ -45,3 +45,37 @@ func TestFetchFromURL(t *testing.T) {
 		}
 	})
 }
+
+func TestFetchFromURLWithStatus(t *testing.T) {
+	t.Run("live rate sets fallback false", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"rates":{"MYR":4.326}}`))
+		}))
+		defer srv.Close()
+
+		rate, fallback := fetchFromURLWithStatus(context.Background(), srv.Client(), srv.URL)
+		if rate != 4.33 || fallback {
+			t.Fatalf("got (%.2f, %v), want (4.33, false)", rate, fallback)
+		}
+	})
+
+	t.Run("http error sets fallback true", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		rate, fallback := fetchFromURLWithStatus(context.Background(), srv.Client(), srv.URL)
+		if rate != defaultUSDToMYR || !fallback {
+			t.Fatalf("got (%.2f, %v), want (%.2f, true)", rate, fallback, defaultUSDToMYR)
+		}
+	})
+
+	t.Run("network error sets fallback true", func(t *testing.T) {
+		rate, fallback := fetchFromURLWithStatus(context.Background(), &http.Client{}, "http://127.0.0.1:1/unreachable")
+		if rate != defaultUSDToMYR || !fallback {
+			t.Fatalf("got (%.2f, %v), want (%.2f, true)", rate, fallback, defaultUSDToMYR)
+		}
+	})
+}

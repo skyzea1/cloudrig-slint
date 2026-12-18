@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
@@ -34,6 +35,46 @@ func ScheduleName(instanceName string) string {
 		name = name[:64]
 	}
 	return name
+}
+
+// ScheduleNameForInstance returns an EventBridge Scheduler schedule name unique
+// to instanceID so arming daily stop on a secondary VM never overwrites the
+// default VM's schedule (even if both share the same Name tag).
+func ScheduleNameForInstance(instanceName, instanceID string) string {
+	cleanID := sanitizeIdentifier(strings.TrimSpace(instanceID))
+	if cleanID == "" {
+		return ScheduleName(instanceName)
+	}
+	const suffix = "-daily-stop"
+	cleanName := sanitizeIdentifier(strings.TrimSpace(instanceName))
+	if cleanName == "" || strings.EqualFold(cleanName, cleanID) {
+		name := cleanID + suffix
+		if !strings.HasPrefix(strings.ToLower(name), "cloudrig-") {
+			name = "cloudrig-" + name
+		}
+		if len(name) > 64 {
+			name = name[:64]
+		}
+		return name
+	}
+
+	prefix := cleanName
+	if !strings.HasPrefix(strings.ToLower(prefix), "cloudrig-") {
+		prefix = "cloudrig-" + prefix
+	}
+	tail := "-" + cleanID + suffix
+	maxPrefix := 64 - len(tail)
+	if maxPrefix < len("cloudrig") {
+		name := "cloudrig-" + cleanID + suffix
+		if len(name) > 64 {
+			name = name[:64]
+		}
+		return name
+	}
+	if len(prefix) > maxPrefix {
+		prefix = strings.TrimRight(prefix[:maxPrefix], "-")
+	}
+	return prefix + tail
 }
 
 func sanitizeIdentifier(s string) string {
@@ -159,38 +200,67 @@ func mapCronDOWToAWS(d int) int {
 // Amazon EventBridge Scheduler with permission to stop only the specified
 // CloudRig-managed EC2 instance.
 func EnsureSchedulerRole(ctx context.Context, region, instanceName, instanceID string) (string, bool, error) {
-	identRaw, err := runAWSFunc(ctx, region, "sts", "get-caller-identity")
-	if err != nil {
-		return "", false, fmt.Errorf("resolve AWS account ID: %w", err)
-	}
-	var ident struct {
-		Account string `json:"Account"`
-	}
-	if err := json.Unmarshal(identRaw, &ident); err != nil || strings.TrimSpace(ident.Account) == "" {
-		return "", false, fmt.Errorf("parse AWS account ID from sts get-caller-identity")
-	}
+	roleCtx, roleCancel := context.WithCancel(ctx)
+	defer roleCancel()
 
-	var roleARN string
-	createdRole := false
-	roleRaw, err := runAWSFunc(ctx, region, "iam", "get-role", "--role-name", schedulerRoleName)
-	if err == nil {
-		var resp struct {
-			Role struct {
-				Arn string `json:"Arn"`
-			} `json:"Role"`
+	var (
+		wg          sync.WaitGroup
+		accountID   string
+		identErr    error
+		roleARN     string
+		createdRole bool
+		roleErr     error
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		identRaw, err := runAWSFunc(roleCtx, region, "sts", "get-caller-identity")
+		if err != nil {
+			identErr = fmt.Errorf("resolve AWS account ID: %w", err)
+			roleCancel()
+			return
 		}
-		if json.Unmarshal(roleRaw, &resp) == nil {
-			roleARN = strings.TrimSpace(resp.Role.Arn)
+		var ident struct {
+			Account string `json:"Account"`
 		}
-	} else {
+		if err := json.Unmarshal(identRaw, &ident); err != nil || strings.TrimSpace(ident.Account) == "" {
+			identErr = fmt.Errorf("parse AWS account ID from sts get-caller-identity")
+			roleCancel()
+			return
+		}
+		accountID = strings.TrimSpace(ident.Account)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		roleRaw, err := runAWSFunc(roleCtx, region, "iam", "get-role", "--role-name", schedulerRoleName)
+		if err == nil {
+			var resp struct {
+				Role struct {
+					Arn string `json:"Arn"`
+				} `json:"Role"`
+			}
+			if json.Unmarshal(roleRaw, &resp) == nil {
+				roleARN = strings.TrimSpace(resp.Role.Arn)
+			}
+			return
+		}
+		if roleCtx.Err() != nil {
+			roleErr = roleCtx.Err()
+			return
+		}
 		trustDoc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"scheduler.amazonaws.com"},"Action":"sts:AssumeRole"}]}`
-		createRaw, cErr := runAWSFunc(ctx, region, "iam", "create-role",
+		createRaw, cErr := runAWSFunc(roleCtx, region, "iam", "create-role",
 			"--role-name", schedulerRoleName,
 			"--assume-role-policy-document", trustDoc,
 			"--description", "CloudRig EventBridge Scheduler role for daily EC2 auto-stop",
 		)
 		if cErr != nil {
-			return "", false, fmt.Errorf("create IAM role %s: %w", schedulerRoleName, cErr)
+			roleErr = fmt.Errorf("create IAM role %s: %w", schedulerRoleName, cErr)
+			roleCancel()
+			return
 		}
 		var resp struct {
 			Role struct {
@@ -198,13 +268,22 @@ func EnsureSchedulerRole(ctx context.Context, region, instanceName, instanceID s
 			} `json:"Role"`
 		}
 		if err := json.Unmarshal(createRaw, &resp); err != nil || strings.TrimSpace(resp.Role.Arn) == "" {
-			return "", false, fmt.Errorf("parse ARN for created IAM role %s", schedulerRoleName)
+			roleErr = fmt.Errorf("parse ARN for created IAM role %s", schedulerRoleName)
+			roleCancel()
+			return
 		}
 		roleARN = strings.TrimSpace(resp.Role.Arn)
 		createdRole = true
+	}()
+
+	wg.Wait()
+	roleCancel()
+
+	if err := firstError(ctx, identErr, roleErr); err != nil {
+		return "", createdRole, err
 	}
 
-	instanceARN := fmt.Sprintf("arn:aws:ec2:%s:%s:instance/%s", region, ident.Account, instanceID)
+	instanceARN := fmt.Sprintf("arn:aws:ec2:%s:%s:instance/%s", region, accountID, instanceID)
 	policyDoc, err := json.Marshal(map[string]any{
 		"Version": "2012-10-17",
 		"Statement": []map[string]any{
@@ -239,8 +318,25 @@ func EnsureSchedulerRole(ctx context.Context, region, instanceName, instanceID s
 }
 
 // EnsureDailyStopSchedule creates or updates an Amazon EventBridge Scheduler
-// daily stop rule targeting ec2:stopInstances for the given EC2 instance.
+// daily stop rule targeting ec2:stopInstances for the default EC2 instance.
 func EnsureDailyStopSchedule(ctx context.Context, env *config.Env, instanceID string) error {
+	instanceName := env.Get("AWS_INSTANCE_NAME")
+	return ensureDailyStopScheduleNamed(ctx, env, ScheduleName(instanceName), instanceName, instanceID)
+}
+
+// EnsureDailyStopScheduleForInstance creates or updates an Amazon EventBridge
+// Scheduler daily stop rule with a schedule name and IAM policy unique to
+// instanceID so secondary VMs never overwrite the default VM's schedule.
+func EnsureDailyStopScheduleForInstance(ctx context.Context, env *config.Env, instanceName, instanceID string) error {
+	schedName := ScheduleNameForInstance(instanceName, instanceID)
+	policySuffix := strings.TrimSpace(instanceID)
+	if policySuffix == "" {
+		policySuffix = instanceName
+	}
+	return ensureDailyStopScheduleNamed(ctx, env, schedName, policySuffix, instanceID)
+}
+
+func ensureDailyStopScheduleNamed(ctx context.Context, env *config.Env, schedName, policySuffix, instanceID string) error {
 	cronExpr := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON"))
 	if cronExpr == "" {
 		return nil
@@ -255,11 +351,45 @@ func EnsureDailyStopSchedule(ctx context.Context, env *config.Env, instanceID st
 	}
 
 	region := env.Get("AWS_REGION")
-	instanceName := env.Get("AWS_INSTANCE_NAME")
-	schedName := ScheduleName(instanceName)
 
-	roleARN, createdRole, err := EnsureSchedulerRole(ctx, region, instanceName, instanceID)
-	if err != nil {
+	schedCtx, schedCancel := context.WithCancel(ctx)
+	defer schedCancel()
+
+	var (
+		wg          sync.WaitGroup
+		roleARN     string
+		createdRole bool
+		roleErr     error
+		action      = "create-schedule"
+		getSchedErr error
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var err error
+		roleARN, createdRole, err = EnsureSchedulerRole(schedCtx, region, policySuffix, instanceID)
+		if err != nil {
+			roleErr = err
+			schedCancel()
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, getErr := runAWSFunc(schedCtx, region, "scheduler", "get-schedule", "--name", schedName); getErr == nil {
+			action = "update-schedule"
+		} else if !isScheduleNotFound(getErr) {
+			getSchedErr = fmt.Errorf("check existing EventBridge schedule %s: %w", schedName, getErr)
+			schedCancel()
+		}
+	}()
+
+	wg.Wait()
+	schedCancel()
+
+	if err := firstError(ctx, roleErr, getSchedErr); err != nil {
 		return err
 	}
 
@@ -276,13 +406,6 @@ func EnsureDailyStopSchedule(ctx context.Context, env *config.Env, instanceID st
 	})
 	if err != nil {
 		return err
-	}
-
-	action := "create-schedule"
-	if _, getErr := runAWSFunc(ctx, region, "scheduler", "get-schedule", "--name", schedName); getErr == nil {
-		action = "update-schedule"
-	} else if !isScheduleNotFound(getErr) {
-		return fmt.Errorf("check existing EventBridge schedule %s: %w", schedName, getErr)
 	}
 
 	args := []string{
@@ -324,7 +447,7 @@ func EnsureDailyStopSchedule(ctx context.Context, env *config.Env, instanceID st
 // creates or updates its EventBridge Scheduler daily stop rule.
 func AttachDailyStopSchedule(ctx context.Context, env *config.Env) error {
 	cronExpr := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON"))
-	if msg := config.ValidateCron(cronExpr); msg != "" {
+	if msg := config.ValidateAWSCron(cronExpr); msg != "" {
 		return fmt.Errorf("invalid AWS_DAILY_STOP_CRON %q: %s", cronExpr, msg)
 	}
 	tz := cmp.Or(strings.TrimSpace(env.Get("AWS_TIMEZONE")), "UTC")
@@ -338,11 +461,50 @@ func AttachDailyStopSchedule(ctx context.Context, env *config.Env) error {
 	return EnsureDailyStopSchedule(ctx, env, st.InstanceID)
 }
 
+// AttachDailyStopScheduleByID resolves an explicit EC2 instance by ID and
+// creates or updates a per-instance-ID EventBridge Scheduler daily stop rule.
+func AttachDailyStopScheduleByID(ctx context.Context, env *config.Env, instanceID string) error {
+	cronExpr := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON"))
+	if msg := config.ValidateCron(cronExpr); msg != "" {
+		return fmt.Errorf("invalid AWS_DAILY_STOP_CRON %q: %s", cronExpr, msg)
+	}
+	tz := cmp.Or(strings.TrimSpace(env.Get("AWS_TIMEZONE")), "UTC")
+	if msg := config.ValidateTimezone(tz); msg != "" {
+		return fmt.Errorf("invalid AWS_TIMEZONE %q: %s", tz, msg)
+	}
+	instanceID = strings.TrimSpace(instanceID)
+	if err := ValidateInstanceID(instanceID); err != nil {
+		return err
+	}
+	st, err := GetStatusByID(ctx, env.Get("AWS_REGION"), instanceID)
+	if err != nil {
+		return err
+	}
+	if !st.Exists {
+		return fmt.Errorf("AWS instance %q does not exist", instanceID)
+	}
+	return EnsureDailyStopScheduleForInstance(ctx, env, st.Name, st.InstanceID)
+}
+
 // DeleteDailyStopSchedule removes the EventBridge Scheduler daily stop rule
 // for the configured CloudRig EC2 instance. Missing schedules are ignored.
 func DeleteDailyStopSchedule(ctx context.Context, env *config.Env) error {
-	region := env.Get("AWS_REGION")
-	schedName := ScheduleName(env.Get("AWS_INSTANCE_NAME"))
+	return DeleteDailyStopScheduleByName(ctx, env.Get("AWS_REGION"), env.Get("AWS_INSTANCE_NAME"))
+}
+
+// DeleteDailyStopScheduleByName removes the EventBridge Scheduler daily stop
+// rule for a specific CloudRig EC2 instance name in the given region.
+// Missing schedules or empty instance names are ignored.
+func DeleteDailyStopScheduleByName(ctx context.Context, region, instanceName string) error {
+	region = strings.TrimSpace(region)
+	instanceName = strings.TrimSpace(instanceName)
+	if instanceName == "" {
+		return nil
+	}
+	if err := ValidateRegion(region); err != nil {
+		return err
+	}
+	schedName := ScheduleName(instanceName)
 	if _, err := runAWSFunc(ctx, region, "scheduler", "delete-schedule", "--name", schedName); err != nil {
 		if isScheduleNotFound(err) {
 			return nil

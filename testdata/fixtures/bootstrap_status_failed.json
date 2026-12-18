@@ -1,0 +1,101 @@
+{
+  "host": "100.64.0.10",
+  "ready": false,
+  "failed": true,
+  "overall_state": "failed",
+  "source": "SSH",
+  "stages": [
+    {
+      "id": "power-plan",
+      "name": "High Performance Power Plan",
+      "index": 1,
+      "total": 12,
+      "state": "ok"
+    },
+    {
+      "id": "firewall",
+      "name": "Windows Firewall Rules",
+      "index": 2,
+      "total": 12,
+      "state": "ok"
+    },
+    {
+      "id": "nvidia-driver",
+      "name": "NVIDIA GPU Driver",
+      "index": 3,
+      "total": 12,
+      "state": "ok"
+    },
+    {
+      "id": "virtual-display-driver",
+      "name": "Virtual Display Driver",
+      "index": 4,
+      "total": 12,
+      "state": "failed",
+      "message": "[cloudrig] Installing virtual-display-driver..."
+    },
+    {
+      "id": "gaming-runtimes",
+      "name": "Visual C++ & DirectX Runtimes",
+      "index": 5,
+      "total": 12,
+      "state": "skipped"
+    },
+    {
+      "id": "vb-audio",
+      "name": "VB-Audio Virtual Cable",
+      "index": 6,
+      "total": 12,
+      "state": "skipped"
+    },
+    {
+      "id": "cloudrig-boot-task",
+      "name": "CloudRig Boot Task",
+      "index": 7,
+      "total": 12,
+      "state": "skipped"
+    },
+    {
+      "id": "tailscale",
+      "name": "Tailscale VPN",
+      "index": 8,
+      "total": 12,
+      "state": "skipped"
+    },
+    {
+      "id": "sunshine",
+      "name": "Sunshine Streaming Server",
+      "index": 9,
+      "total": 12,
+      "state": "skipped"
+    },
+    {
+      "id": "steam",
+      "name": "Steam Client",
+      "index": 10,
+      "total": 12,
+      "state": "skipped"
+    },
+    {
+      "id": "games-disk",
+      "name": "Persistent Games Disk",
+      "index": 11,
+      "total": 12,
+      "state": "skipped"
+    },
+    {
+      "id": "cloudrig-watchdog",
+      "name": "Idle & Session Watchdog",
+      "index": 12,
+      "total": 12,
+      "state": "skipped"
+    }
+  ],
+  "failed_stage": "Stage 4 of 12 failed: Virtual Display Driver",
+  "failure_reason": "[cloudrig] Installing virtual-display-driver...",
+  "recovery_hint": "Check outbound internet access on the VM and retry bootstrap or recreate the VM.",
+  "lines": [
+    "[cloudrig] Installing virtual-display-driver...",
+    "[cloudrig] Bootstrap failed: step=virtual-display-driver exit_code=1603"
+  ]
+}
