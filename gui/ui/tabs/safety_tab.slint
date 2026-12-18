@@ -54,7 +54,7 @@ export component SafetyTab inherits VerticalLayout {
         CheckBox {
             height: 28px;
             text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
-            enabled: !AppState.busy && AppState.backend-ok;
+            enabled: !AppState.saving-config && AppState.backend-ok;
             checked <=> AppState.auto-stop-on-exit;
             toggled => { AppLogic.toggle-auto-stop(self.checked); }
         }
@@ -177,7 +177,7 @@ export component SafetyTab inherits VerticalLayout {
                                 : (AppState.watchdog-sync-state == "failed" ? "Retry Sync" : "Sync Now");
                             compact: true;
                             height: 28px;
-                            enabled: !AppState.watchdog-syncing && !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            enabled: !AppState.watchdog-syncing && !AppState.vm-action-busy && AppState.backend-ok && !AppState.safety-has-errors;
                             clicked => { AppLogic.sync-watchdog-limits(); }
                         }
                     }
@@ -270,7 +270,9 @@ export component SafetyTab inherits VerticalLayout {
                             text: "Arm Daily Stop";
                             height: 34px;
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok && !AppState.safety-has-errors;
+                            loading: AppState.vm-action-busy && AppState.active-action-kind == "arm-daily-stop";
+                            loading-text: "Arming...";
                             clicked => { AppLogic.arm-daily-stop(); }
                         }
                     }
@@ -386,7 +388,9 @@ export component SafetyTab inherits VerticalLayout {
                             text: "Arm Daily Stop";
                             height: 34px;
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok && !AppState.safety-has-errors;
+                            loading: AppState.vm-action-busy && AppState.active-action-kind == "arm-daily-stop";
+                            loading-text: "Arming...";
                             clicked => { AppLogic.arm-daily-stop(); }
                         }
                     }
@@ -441,13 +445,103 @@ export component SafetyTab inherits VerticalLayout {
             }
         }
 
+        Divider { }
+
+        // Budget Guard (Client-Side Spending Caps)
+        VerticalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            Text {
+                text: "Budget Guard — Client-Side Monthly & Session Spend Caps";
+                color: Theme.text-primary;
+                font-size: Theme.font-body;
+                font-weight: 700;
+            }
+            Text {
+                text: "Track spend locally without extra cloud IAM roles. Set 0 to disable a cap. Monthly caps gate new launches; session caps auto-stop your running VM when reached.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                alignment: start;
+
+                LabeledLineEdit {
+                    label: "Monthly Cap (USD):";
+                    accessible-name-override: "Monthly Budget Cap (USD)";
+                    hint: "Maximum monthly cloud spend in USD before new VM launches require confirmation (0 disables).";
+                    show-hint: false;
+                    label-font-weight: 400;
+                    row-spacing: Theme.space-sm;
+                    input-width: 84px;
+                    text <=> AppState.monthly-budget-usd;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
+                }
+
+                LabeledLineEdit {
+                    label: "Session Cap (USD):";
+                    accessible-name-override: "Session Budget Cap (USD)";
+                    hint: "Maximum single-session spend in USD before CloudRig automatically stops the VM (0 disables).";
+                    show-hint: false;
+                    label-font-weight: 400;
+                    row-spacing: Theme.space-sm;
+                    input-width: 84px;
+                    text <=> AppState.session-budget-usd;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
+                }
+
+                LabeledLineEdit {
+                    label: "Alert at (%):";
+                    accessible-name-override: "Budget Alert Threshold (%)";
+                    hint: "Percentage of budget cap that triggers a warning (0 disables, 1-100).";
+                    show-hint: false;
+                    label-font-weight: 400;
+                    row-spacing: Theme.space-sm;
+                    input-width: 68px;
+                    text <=> AppState.budget-alert-pct;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
+                }
+            }
+            if AppState.safety-monthly-budget-error != "" : Text {
+                text: AppState.safety-monthly-budget-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+            if AppState.safety-session-budget-error != "" : Text {
+                text: AppState.safety-session-budget-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+            if AppState.safety-budget-alert-error != "" : Text {
+                text: AppState.safety-budget-alert-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+        }
+
         HorizontalLayout {
             alignment: start;
             spacing: Theme.space-md;
             ActionButton {
                 text: "Save Safety Settings";
                 variant: "primary";
-                enabled: !AppState.busy && !AppState.safety-has-errors;
+                enabled: !AppState.saving-config && !AppState.safety-has-errors;
+                loading: AppState.saving-config;
+                loading-text: "Saving...";
                 clicked => { AppLogic.save-safety-settings(); }
             }
             if AppState.safety-dirty : InlineStatus {
@@ -490,6 +584,8 @@ export component SafetyTab inherits VerticalLayout {
                     variant: "primary";
                     compact: true;
                     enabled: !AppState.checking-quota && AppState.backend-ok;
+                    loading: AppState.checking-quota;
+                    loading-text: "Checking...";
                     clicked => { AppLogic.check-quotas(); }
                 }
                 if AppState.quota-console-url != "" : ActionButton {
@@ -581,9 +677,20 @@ export component SafetyTab inherits VerticalLayout {
                     level: 3;
                 }
                 InlineStatus {
-                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.resource-inventory.length} items";
-                    accent: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky
-                        : (AppState.resource-inventory.length > 0 ? Theme.accent-sky : Theme.text-muted);
+                    text: AppState.cloud-sync-state == "syncing"
+                        ? "Syncing..."
+                        : AppState.cloud-sync-state == "error"
+                            ? "Sync failed"
+                            : AppState.cloud-sync-state == "partial"
+                                ? "Partial sync"
+                                : "\{AppState.resource-inventory.length} items";
+                    accent: AppState.cloud-sync-state == "syncing"
+                        ? Theme.accent-sky
+                        : AppState.cloud-sync-state == "error"
+                            ? Theme.accent-red
+                            : AppState.cloud-sync-state == "partial"
+                                ? Theme.accent-amber
+                                : (AppState.resource-inventory.length > 0 ? Theme.accent-sky : Theme.text-muted);
                 }
             }
 
@@ -595,14 +702,72 @@ export component SafetyTab inherits VerticalLayout {
             }
         }
 
-        if !AppState.cloud-synced || AppState.cloud-syncing : Text {
+        if AppState.cloud-sync-state == "syncing" : Text {
             text: "Syncing \{AppState.provider-short} disks, snapshots, firewalls, and schedules...";
             color: Theme.accent-sky;
             font-size: Theme.font-sm;
             wrap: word-wrap;
         }
 
-        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.resource-inventory.length == 0 : Text {
+        if AppState.cloud-sync-state == "error" : InsetPanel {
+            bg: Theme.accent-red-soft;
+
+            HorizontalLayout {
+                padding: 12px;
+                spacing: Theme.space-md;
+                alignment: space-between;
+
+                Text {
+                    text: AppState.cloud-sync-error != ""
+                        ? AppState.cloud-sync-error
+                        : "Could not load \{AppState.provider-short} cloud resources. Existing disks, snapshots, firewalls, or schedules may still exist.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                ActionButton {
+                    text: "Retry Sync";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.sync-cloud(); }
+                }
+            }
+        }
+
+        if AppState.cloud-sync-state == "partial" : InsetPanel {
+            bg: Theme.accent-amber-soft;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: Theme.space-md;
+                alignment: space-between;
+
+                Text {
+                    text: AppState.cloud-sync-error != ""
+                        ? "Partial sync: \{AppState.cloud-sync-error}"
+                        : "Some \{AppState.provider-short} resource inventory queries failed. Showing available items.";
+                    color: #FDE68A;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                ActionButton {
+                    text: "Retry Sync";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.sync-cloud(); }
+                }
+            }
+        }
+
+        if AppState.cloud-sync-state == "ok" && AppState.resource-inventory.length == 0 : Text {
             text: "No remaining disks, snapshots, custom firewall rules, or schedules detected.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;
@@ -662,7 +827,7 @@ export component SafetyTab inherits VerticalLayout {
                         text: "Delete";
                         variant: "danger";
                         compact: true;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok;
                         clicked => {
                             if (item.kind == "Snapshot") {
                                 AppLogic.open-delete-snapshot-modal(item.name, item.detail);

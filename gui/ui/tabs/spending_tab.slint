@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Section, InsetPanel, InlineStatus, SectionHeading, StatusPill, TargetBadge, ActionButton, MetricTile, LabeledComboBox, LabeledSlider } from "../components.slint";
+import { Section, InsetPanel, InlineStatus, SectionHeading, StatusPill, TargetBadge, ActionButton, MetricTile, LabeledComboBox, LabeledSlider, ProgressBar } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -107,9 +107,20 @@ export component SpendingTab inherits VerticalLayout {
                     level: 3;
                 }
                 InlineStatus {
-                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.active-vm-count} running";
-                    accent: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky
-                        : (AppState.active-vm-count > 0 ? Theme.accent-green : Theme.text-muted);
+                    text: AppState.cloud-sync-state == "syncing"
+                        ? "Syncing..."
+                        : AppState.cloud-sync-state == "error"
+                            ? "Sync failed"
+                            : AppState.cloud-sync-state == "partial"
+                                ? "Partial sync"
+                                : "\{AppState.active-vm-count} running";
+                    accent: AppState.cloud-sync-state == "syncing"
+                        ? Theme.accent-sky
+                        : AppState.cloud-sync-state == "error"
+                            ? Theme.accent-red
+                            : AppState.cloud-sync-state == "partial"
+                                ? Theme.accent-amber
+                                : (AppState.active-vm-count > 0 ? Theme.accent-green : Theme.text-muted);
                 }
             }
 
@@ -121,14 +132,72 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        if !AppState.cloud-synced || AppState.cloud-syncing : Text {
+        if AppState.cloud-sync-state == "syncing" : Text {
             text: "Syncing \{AppState.provider-short} cloud VMs...";
             color: Theme.accent-sky;
             font-size: Theme.font-sm;
             wrap: word-wrap;
         }
 
-        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.active-vms.length == 0 : Text {
+        if AppState.cloud-sync-state == "error" : InsetPanel {
+            bg: Theme.accent-red-soft;
+
+            HorizontalLayout {
+                padding: 12px;
+                spacing: Theme.space-md;
+                alignment: space-between;
+
+                Text {
+                    text: AppState.cloud-sync-error != ""
+                        ? AppState.cloud-sync-error
+                        : "Could not load \{AppState.provider-short} VMs. Your running instances are not hidden or deleted.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                ActionButton {
+                    text: "Retry Sync";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok;
+                    clicked => { AppLogic.sync-cloud(); }
+                }
+            }
+        }
+
+        if AppState.cloud-sync-state == "partial" : InsetPanel {
+            bg: Theme.accent-amber-soft;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: Theme.space-md;
+                alignment: space-between;
+
+                Text {
+                    text: AppState.cloud-sync-error != ""
+                        ? "Partial sync: \{AppState.cloud-sync-error}"
+                        : "Some \{AppState.provider-short} cloud data could not be refreshed. Showing available resources.";
+                    color: #FDE68A;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                ActionButton {
+                    text: "Retry Sync";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok;
+                    clicked => { AppLogic.sync-cloud(); }
+                }
+            }
+        }
+
+        if AppState.cloud-sync-state == "ok" && AppState.active-vms.length == 0 : Text {
             text: "No cloud VMs found in your \{AppState.provider-short} account. Create a VM from Home or click Sync Cloud in the top bar.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;
@@ -196,9 +265,11 @@ export component SpendingTab inherits VerticalLayout {
 
                     if vm.running : ActionButton {
                         text: "Stop";
-                        variant: "danger";
+                        variant: "warning";
                         compact: true;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok;
+                        loading: AppState.vm-action-busy && AppState.active-action-kind == "stop-vm";
+                        loading-text: "Stopping...";
                         clicked => { AppLogic.stop-specific-vm(vm.name, vm.location, vm.instance-id); }
                     }
                 }
@@ -252,30 +323,55 @@ export component SpendingTab inherits VerticalLayout {
         }
     }
 
-    // AWS Live Month-to-Date Spend Section (provider-scoped)
-    if AppState.provider-index == 1 : Section {
-        accessible-title: "AWS Live Month-to-Date Spend (Cost Explorer)";
+    // Month-to-Date Spend Section (GCP Local Ledger Estimated + AWS Cost Explorer Live)
+    Section {
+        accessible-title: AppState.provider-index == 0
+            ? "GCP Month-to-Date Spend (Estimated Local Ledger)"
+            : "AWS Live Month-to-Date Spend (Cost Explorer)";
         show-divider: true;
 
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            SectionHeading {
-                text: "AWS Live Month-to-Date Spend (Cost Explorer)";
-                level: 3;
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                SectionHeading {
+                    text: AppState.provider-index == 0
+                        ? "GCP Month-to-Date Spend (Estimated)"
+                        : "AWS Live Month-to-Date Spend (Cost Explorer)";
+                    level: 3;
+                }
+                if AppState.provider-index == 0 : InlineStatus {
+                    text: "Estimated";
+                    accent: Theme.accent-amber;
+                }
             }
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                ActionButton {
+                if AppState.provider-index == 0 : ActionButton {
+                    text: "Refresh GCP Spend";
+                    variant: "primary";
+                    compact: true;
+                    enabled: !AppState.checking-spend && AppState.backend-ok;
+                    clicked => { AppLogic.refresh-gcp-spend(); }
+                }
+                if AppState.provider-index == 0 : ActionButton {
+                    text: "Open GCP Billing";
+                    compact: true;
+                    clicked => { AppLogic.open-gcp-billing(); }
+                }
+                if AppState.provider-index == 1 : ActionButton {
                     text: "Refresh Live AWS Spend";
                     variant: "primary";
                     compact: true;
                     enabled: !AppState.checking-spend && AppState.backend-ok;
+                    loading: AppState.checking-spend;
+                    loading-text: "Checking...";
                     clicked => { AppLogic.refresh-aws-spend(); }
                 }
-                if AppState.aws-billing-url != "" : ActionButton {
+                if AppState.provider-index == 1 && AppState.aws-billing-url != "" : ActionButton {
                     text: "Open AWS Billing";
                     compact: true;
                     clicked => { AppLogic.open-aws-billing(); }
@@ -283,14 +379,60 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        if !AppState.has-aws-spend : Text {
+        // GCP Local Ledger Spend View
+        if AppState.provider-index == 0 && !AppState.has-gcp-spend : Text {
+            text: "Click 'Refresh GCP Spend' to load estimated month-to-date compute and storage spend from your local CloudRig ledger.";
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.provider-index == 0 && AppState.has-gcp-spend : VerticalLayout {
+            spacing: 6px;
+
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                alignment: start;
+
+                Text {
+                    text: AppState.gcp-spend-total;
+                    color: Theme.accent-green;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: AppState.gcp-spend-period;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-sm;
+                    vertical-alignment: center;
+                }
+            }
+
+            if AppState.gcp-spend-breakdown != "" : Text {
+                text: AppState.gcp-spend-breakdown;
+                color: Theme.text-secondary;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+
+            if AppState.gcp-spend-note != "" : Text {
+                text: AppState.gcp-spend-note;
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+        }
+
+        // AWS Cost Explorer Spend View
+        if AppState.provider-index == 1 && !AppState.has-aws-spend : Text {
             text: "Click 'Refresh Live AWS Spend' to query your AWS Cost Explorer unblended month-to-date spend.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;
             wrap: word-wrap;
         }
 
-        if AppState.has-aws-spend && AppState.aws-spend-available : HorizontalLayout {
+        if AppState.provider-index == 1 && AppState.has-aws-spend && AppState.aws-spend-available : HorizontalLayout {
             spacing: Theme.space-md;
             alignment: start;
 
@@ -309,11 +451,43 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        if AppState.has-aws-spend && !AppState.aws-spend-available : Text {
+        if AppState.provider-index == 1 && AppState.has-aws-spend && !AppState.aws-spend-available : Text {
             text: AppState.aws-spend-note;
             color: Theme.accent-amber;
             font-size: Theme.font-sm;
             wrap: word-wrap;
+        }
+
+        // Monthly Budget Progress Bar (shown for both GCP and AWS when MONTHLY_BUDGET_USD > 0)
+        if AppState.has-monthly-budget : VerticalLayout {
+            spacing: 6px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Theme.space-sm;
+
+                Text {
+                    text: "Monthly Budget Usage";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                }
+                Text {
+                    text: AppState.budget-progress-text;
+                    color: AppState.budget-progress-level == "error" ? Theme.accent-red
+                        : (AppState.budget-progress-level == "warn" ? Theme.accent-amber : Theme.accent-green);
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                }
+            }
+
+            ProgressBar {
+                progress: AppState.budget-progress;
+                percent: AppState.budget-percent;
+                label: "Monthly budget usage";
+                fill-color: AppState.budget-progress-level == "error" ? Theme.accent-red
+                    : (AppState.budget-progress-level == "warn" ? Theme.accent-amber : Theme.accent-green);
+            }
         }
     }
 
@@ -343,13 +517,48 @@ export component SpendingTab inherits VerticalLayout {
                 ActionButton {
                     text: "Create Snapshot Now";
                     compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok;
+                    loading: AppState.vm-action-busy && AppState.active-action-kind == "create-snapshot";
+                    loading-text: "Creating...";
                     clicked => { AppLogic.create-gcp-snapshot(); }
                 }
             }
         }
 
-        if AppState.disk-rows.length == 0 : Text {
+        if AppState.storage-burn-total-text != "" : InsetPanel {
+            bg: Theme.bg-card-alt;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                alignment: space-between;
+                spacing: Theme.space-sm;
+
+                Text {
+                    text: AppState.storage-burn-total-text;
+                    color: Theme.accent-sky;
+                    font-size: Theme.font-sm;
+                    font-weight: 700;
+                }
+                if AppState.storage-burn-detail-text != "" : Text {
+                    text: AppState.storage-burn-detail-text;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        if AppState.cloud-sync-state == "error" && AppState.disk-rows.length == 0 : Text {
+            text: "Pricing and disk inventory paused until cloud sync succeeds.";
+            color: Theme.accent-red;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.cloud-sync-state == "ok" && AppState.disk-rows.length == 0 : Text {
             text: AppState.provider-index == 0 ? "No GCP disks discovered yet." : "No AWS EBS volumes discovered yet.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;
@@ -401,7 +610,7 @@ export component SpendingTab inherits VerticalLayout {
                     ActionButton {
                         text: "Resize";
                         compact: true;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok;
                         clicked => {
                             AppLogic.open-resize-disk-modal(d.name, d.location, d.size-gb, d.disk-type);
                         }
@@ -409,7 +618,7 @@ export component SpendingTab inherits VerticalLayout {
                     ActionButton {
                         text: "Snapshot";
                         compact: true;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok;
                         clicked => {
                             AppLogic.snapshot-disk(d.name, d.location);
                         }
@@ -418,7 +627,7 @@ export component SpendingTab inherits VerticalLayout {
                         text: "Delete";
                         variant: "danger";
                         compact: true;
-                        enabled: d.can-delete && !d.in-use && !AppState.busy && AppState.backend-ok;
+                        enabled: d.can-delete && !d.in-use && !AppState.vm-action-busy && AppState.backend-ok;
                         clicked => {
                             AppLogic.open-delete-disk-modal(
                                 d.name,
@@ -484,7 +693,7 @@ export component SpendingTab inherits VerticalLayout {
                             text: "Restore";
                             variant: "primary";
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok;
+                            enabled: !AppState.vm-action-busy && AppState.backend-ok;
                             clicked => {
                                 AppLogic.open-restore-snapshot-modal(s.name, s.disk-size-gb);
                             }
@@ -493,7 +702,7 @@ export component SpendingTab inherits VerticalLayout {
                             text: "Delete";
                             variant: "danger";
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok;
+                            enabled: !AppState.vm-action-busy && AppState.backend-ok;
                             clicked => {
                                 AppLogic.open-delete-snapshot-modal(
                                     s.name,
