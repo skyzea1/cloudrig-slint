@@ -1,0 +1,11 @@
+{
+  "provider": "aws",
+  "period_start": "2026-01-01",
+  "period_end": "2026-01-15",
+  "total_usd": 12.34,
+  "total_myr": 54.91,
+  "fx_rate": 4.45,
+  "available": true,
+  "note": "Unblended MTD spend",
+  "console_url": "https://console.aws.amazon.com/billing/home#/"
+}

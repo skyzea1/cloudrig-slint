@@ -1,0 +1,85 @@
+{
+  "provider": "gcp",
+  "sync_status": "",
+  "projects": [
+    "demo-proj"
+  ],
+  "zones": [
+    "asia-southeast1-a",
+    "asia-southeast1-b"
+  ],
+  "presets": [
+    {
+      "machine_type": "g2-standard-4",
+      "gpu_type": "nvidia-l4",
+      "gpu_label": "NVIDIA L4 (24 GB VRAM)",
+      "built_in_gpu": true,
+      "gpu_count": 1,
+      "gpu_count_label": "1",
+      "max_gpu_count": 1,
+      "gpu_spot_usd_per_hour": 0.22,
+      "vcpu": 4,
+      "ram_gb": 16,
+      "est_spot_usd_per_hour": 0.34,
+      "est_ondemand_usd_per_hour": 0.84,
+      "live_price": true,
+      "in_zone": true,
+      "zones": [
+        "asia-southeast1-a",
+        "asia-southeast1-b"
+      ],
+      "description": "L4 24GB — 1440p/4K Ultra"
+    }
+  ],
+  "instances": [
+    {
+      "name": "cloudrig-gcp-l4",
+      "zone": "asia-southeast1-b",
+      "status": "RUNNING",
+      "machine_type": "g2-standard-4",
+      "gpu_type": "nvidia-l4",
+      "external_ip": "203.0.113.42",
+      "spot": true
+    }
+  ],
+  "disks": [
+    {
+      "name": "cloudrig-gcp-l4-games",
+      "zone": "asia-southeast1-b",
+      "size_gb": "200",
+      "type": "pd-balanced",
+      "status": "READY",
+      "in_use": true
+    }
+  ],
+  "snapshots": [
+    {
+      "name": "cloudrig-gcp-l4-games-20260101",
+      "status": "READY",
+      "disk_size_gb": "200",
+      "storage_mb": 48210,
+      "created_at": "2026-01-01T00:00:00Z",
+      "source_disk": "cloudrig-gcp-l4-games"
+    }
+  ],
+  "firewalls": [
+    {
+      "name": "cloudrig-sunshine",
+      "network": "default",
+      "ports": "tcp:47984-47990,udp:47998-48010"
+    }
+  ],
+  "schedules": [
+    {
+      "name": "cloudrig-gcp-l4-daily-stop",
+      "region": "asia-southeast1",
+      "schedule": "0 3 * * *",
+      "time_zone": "Asia/Kuala_Lumpur"
+    }
+  ],
+  "usd_to_myr": 4.45,
+  "live_pricing": true,
+  "warnings": [
+    "Sample non-fatal discovery notice"
+  ]
+}

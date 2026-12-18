@@ -1,4 +1,4 @@
-import { ComboBox, LineEdit, Slider } from "std-widgets.slint";
+import { CheckBox, ComboBox, LineEdit, Slider } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 export component Divider inherits Rectangle {
@@ -14,6 +14,7 @@ export component SectionHeading inherits Text {
     font-size: root.level <= 2 ? Theme.font-title : Theme.font-subhead;
     font-weight: root.level == 1 ? 800 : 700;
     vertical-alignment: center;
+    wrap: word-wrap;
 
     accessible-role: text;
     accessible-label: root.text;
@@ -41,7 +42,7 @@ export component Card inherits Rectangle {
         alignment: start;
 
         if root.heading != "" : VerticalLayout {
-            spacing: 2px;
+            spacing: Theme.space-xs;
             SectionHeading {
                 text: root.heading;
                 level: root.heading-level;
@@ -62,6 +63,8 @@ export component DataTable inherits Rectangle {
     in property <string> label;
     in property <string> description: "";
     in property <int> row-count: 0;
+    in property <length> table-padding: Theme.space-sm;
+    in property <length> table-spacing: Theme.space-xs;
 
     background: Theme.bg-input;
     border-color: Theme.border-subtle;
@@ -75,8 +78,8 @@ export component DataTable inherits Rectangle {
     accessible-item-count: root.row-count;
 
     VerticalLayout {
-        padding: 8px;
-        spacing: 4px;
+        padding: root.table-padding;
+        spacing: root.table-spacing;
         @children
     }
 }
@@ -85,15 +88,18 @@ export component DataTableRow inherits Rectangle {
     in property <int> row-index: 0;
     in property <bool> selected: false;
     in property <bool> selectable: false;
-    in property <length> row-padding: 6px;
-    in property <length> row-spacing: 8px;
+    in property <length> row-padding: Theme.space-sm;
+    in property <length> row-spacing: Theme.space-sm;
     in property <string> row-label;
     in property <string> row-description: "";
-
-    background: root.selected ? Theme.accent-green-soft
+    in property <color> row-background: root.selected ? Theme.accent-green-soft
         : (Math.mod(root.row-index, 2) == 1 ? Theme.bg-card : transparent);
-    border-color: root.selected ? Theme.accent-green : transparent;
-    border-width: root.selected ? 1px : 0px;
+    in property <color> row-border-color: root.selected ? Theme.accent-green : transparent;
+    in property <length> row-border-width: root.selected ? 1px : 0px;
+
+    background: root.row-background;
+    border-color: root.row-border-color;
+    border-width: root.row-border-width;
     border-radius: Theme.radius-sm;
     vertical-stretch: 0;
 
@@ -115,8 +121,9 @@ export component StatusPill inherits Rectangle {
     in property <string> text;
     in property <color> accent: Theme.accent-sky;
     in property <color> bg: Theme.accent-sky-soft;
+    in property <AccessibleLiveness> live-region: AccessibleLiveness.off;
 
-    height: 24px;
+    min-height: 24px;
     vertical-stretch: 0;
     background: root.bg;
     border-color: root.accent;
@@ -124,10 +131,10 @@ export component StatusPill inherits Rectangle {
     border-radius: Theme.radius-pill;
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        padding-top: 2px;
-        padding-bottom: 2px;
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        padding-top: Theme.space-xs;
+        padding-bottom: Theme.space-xs;
         alignment: center;
 
         Text {
@@ -136,7 +143,26 @@ export component StatusPill inherits Rectangle {
             font-size: Theme.font-xs;
             font-weight: 700;
             vertical-alignment: center;
+            accessible-live-region: root.live-region;
         }
+    }
+}
+
+export component SaveStateBadge inherits HorizontalLayout {
+    in property <bool> dirty: false;
+    in property <bool> saved: false;
+
+    spacing: Theme.space-sm;
+
+    if root.dirty : StatusPill {
+        text: "Unsaved";
+        accent: Theme.accent-amber;
+        bg: Theme.accent-amber-soft;
+    }
+    if !root.dirty && root.saved : StatusPill {
+        text: "Saved";
+        accent: Theme.accent-green;
+        bg: Theme.accent-green-soft;
     }
 }
 
@@ -144,7 +170,7 @@ export component TargetBadge inherits Rectangle {
     in property <string> text;
     in property <bool> selected: false;
 
-    height: 24px;
+    min-height: 24px;
     vertical-stretch: 0;
     background: root.selected ? Theme.accent-sky-soft : Theme.bg-input;
     border-color: root.selected ? Theme.accent-sky : Theme.border-strong;
@@ -152,10 +178,10 @@ export component TargetBadge inherits Rectangle {
     border-radius: Theme.radius-sm;
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
-        padding-top: 2px;
-        padding-bottom: 2px;
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        padding-top: Theme.space-xs;
+        padding-bottom: Theme.space-xs;
         alignment: center;
 
         Text {
@@ -164,7 +190,7 @@ export component TargetBadge inherits Rectangle {
             font-size: Theme.font-xs;
             font-weight: 600;
             vertical-alignment: center;
-            overflow: elide;
+            wrap: word-wrap;
         }
     }
 }
@@ -188,7 +214,7 @@ component FocusRing inherits Rectangle {
         y: 2px;
         width: parent.width - 4px;
         height: parent.height - 4px;
-        border-radius: max(0px, root.radius - 2px);
+        border-radius: max(0px, root.radius - root.border-width);
         border-width: 1px;
         border-color: Theme.focus-ring-inner;
         background: transparent;
@@ -239,8 +265,8 @@ export component ActionButton inherits Rectangle {
         : Theme.bg-card-alt;
 
     property <color> hover-bg:
-        root.variant == "success" ? #4ADE80
-        : root.variant == "primary" ? #7DD3FC
+        root.variant == "success" ? Theme.accent-green-hover
+        : root.variant == "primary" ? Theme.accent-sky-hover
         : root.variant == "warning" ? Theme.accent-amber-soft.brighter(0.2)
         : root.variant == "danger" ? Theme.danger-hover-bg
         : root.variant == "outline" ? Theme.accent-sky-soft
@@ -270,7 +296,7 @@ export component ActionButton inherits Rectangle {
         : root.base-bg;
     border-color: root.loading ? root.border-col : (!root.enabled ? Theme.border-subtle : root.border-col);
     border-width: root.variant == "ghost" ? 0px : 1px;
-    height: root.compact ? 32px : 36px;
+    min-height: root.compact ? 32px : 36px;
     vertical-stretch: 0;
     border-radius: Theme.radius-sm;
     opacity: root.loading ? 0.92 : (root.enabled ? 1.0 : 0.48);
@@ -301,16 +327,16 @@ export component ActionButton inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: root.compact ? 11px : 14px;
-        padding-right: root.compact ? 11px : 14px;
-        padding-top: root.compact ? 4px : 6px;
-        padding-bottom: root.compact ? 4px : 6px;
-        spacing: 6px;
+        padding-left: root.compact ? Theme.space-md : Theme.space-lg;
+        padding-right: root.compact ? Theme.space-md : Theme.space-lg;
+        padding-top: root.compact ? Theme.space-xs : Theme.space-sm;
+        padding-bottom: root.compact ? Theme.space-xs : Theme.space-sm;
+        spacing: Theme.space-xs;
         alignment: center;
 
         if root.loading : Text {
             accessible-role: none;
-            text: "↻";
+            text: "...";
             color: root.label-col;
             font-size: root.compact ? Theme.font-xs : Theme.font-sm;
             font-weight: 700;
@@ -348,7 +374,7 @@ export component SegmentedOption inherits Rectangle {
         }
     }
 
-    height: 30px;
+    min-height: 30px;
     vertical-stretch: 0;
     background: root.active ? Theme.accent-sky-soft : (root.enabled && ta.has-hover ? Theme.bg-hover : transparent);
     border-color: root.active ? Theme.accent-sky : transparent;
@@ -387,10 +413,10 @@ export component SegmentedOption inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        padding-top: 4px;
-        padding-bottom: 4px;
+        padding-left: Theme.space-md;
+        padding-right: Theme.space-md;
+        padding-top: Theme.space-xs;
+        padding-bottom: Theme.space-xs;
         alignment: center;
 
         Text {
@@ -404,40 +430,72 @@ export component SegmentedOption inherits Rectangle {
     }
 }
 
+export component SegmentedBar inherits Rectangle {
+    in property <color> surface: Theme.bg-input;
+    in property <string> label: "";
+    in property <string> description: "";
+
+    min-height: 38px;
+    vertical-stretch: 0;
+    background: root.surface;
+    border-color: Theme.border-subtle;
+    border-width: 1px;
+    border-radius: Theme.radius-sm;
+    accessible-role: groupbox;
+    accessible-label: root.label;
+    accessible-description: root.description;
+
+    HorizontalLayout {
+        padding: Theme.space-xs;
+        spacing: Theme.space-xs;
+        @children
+    }
+}
+
 export component NavItem inherits Rectangle {
     in property <string> label;
     in property <string> badge: "";
+    in property <string> accessible-badge: root.badge;
     in property <bool> badge-warn: false;
     in property <bool> active: false;
+    in property <bool> enabled: true;
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
 
     forward-focus: fs;
 
     public function focus-nav() {
-        fs.focus();
+        if (root.enabled) {
+            fs.focus();
+        }
     }
 
     accessible-role: tab;
     accessible-label: root.label;
-    accessible-description: root.badge;
+    accessible-description: root.accessible-badge;
+    accessible-enabled: root.enabled;
     accessible-checked: root.active;
     accessible-item-selectable: true;
     accessible-item-selected: root.active;
-    accessible-action-default => { root.clicked(); }
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
-    height: 38px;
+    min-height: 38px;
     vertical-stretch: 0;
     border-radius: Theme.radius-sm;
-    background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
+    background: root.active ? Theme.accent-sky-soft : (root.enabled && ta.has-hover ? Theme.bg-hover : transparent);
 
     animate background { duration: 150ms; easing: ease-out; }
 
     fs := FocusScope {
         x: 0px;
         width: 0px;
+        enabled: root.enabled;
         key-pressed(event) => {
-            if (event.text == Key.Return || event.text == Key.Space) {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
                 root.clicked();
                 return accept;
             }
@@ -446,27 +504,36 @@ export component NavItem inherits Rectangle {
     }
 
     FocusRing {
-        active: fs.has-focus;
+        active: fs.has-focus && root.enabled;
         radius: root.border-radius;
     }
 
     ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
     }
 
     HorizontalLayout {
         padding-left: 0px;
-        padding-right: 12px;
-        spacing: 10px;
+        padding-right: Theme.space-md;
+        padding-top: Theme.space-xs;
+        padding-bottom: Theme.space-xs;
+        spacing: Theme.space-sm;
 
         // Active accent bar on the left edge
-        Rectangle {
-            width: 3px;
-            height: 20px;
-            y: 9px;
-            border-radius: 2px;
-            background: root.active ? Theme.accent-sky : transparent;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 3px;
+                height: 20px;
+                border-radius: Theme.radius-xs;
+                background: root.active ? Theme.accent-sky : transparent;
+            }
         }
 
         Text {
@@ -477,30 +544,33 @@ export component NavItem inherits Rectangle {
             font-weight: root.active ? 700 : 500;
             vertical-alignment: center;
             horizontal-stretch: 1;
+            wrap: word-wrap;
         }
 
-        if root.badge != "" && (root.badge == "!" || root.badge-warn) : Rectangle {
-            min-width: 18px;
-            height: 18px;
-            y: 10px;
-            border-radius: 9px;
-            background: Theme.accent-amber-soft;
-            border-color: Theme.accent-amber;
-            border-width: 1px;
+        if root.badge != "" && (root.badge == "!" || root.badge-warn) : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                min-width: 18px;
+                min-height: 18px;
+                border-radius: Theme.radius-pill;
+                background: Theme.accent-amber-soft;
+                border-color: Theme.accent-amber;
+                border-width: 1px;
 
-            HorizontalLayout {
-                padding-left: 5px;
-                padding-right: 5px;
-                alignment: center;
+                HorizontalLayout {
+                    padding-left: Theme.space-xs;
+                    padding-right: Theme.space-xs;
+                    alignment: center;
 
-                Text {
-                    accessible-role: none;
-                    text: root.badge;
-                    color: Theme.accent-amber;
-                    font-size: Theme.font-xs;
-                    font-weight: 800;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                    Text {
+                        accessible-role: none;
+                        text: root.badge;
+                        color: Theme.accent-amber;
+                        font-size: Theme.font-xs;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
@@ -530,8 +600,8 @@ export component MetricTile inherits Rectangle {
     vertical-stretch: 0;
 
     VerticalLayout {
-        padding: 12px;
-        spacing: 4px;
+        padding: Theme.space-md;
+        spacing: Theme.space-xs;
         alignment: start;
 
         Text {
@@ -539,7 +609,6 @@ export component MetricTile inherits Rectangle {
             color: Theme.text-muted;
             font-size: Theme.font-xs;
             font-weight: 700;
-            letter-spacing: 0.6px;
         }
 
         Text {
@@ -547,14 +616,14 @@ export component MetricTile inherits Rectangle {
             color: root.value-color;
             font-size: Theme.font-kpi;
             font-weight: 700;
-            overflow: elide;
+            wrap: word-wrap;
         }
 
         if root.subtext != "" : Text {
             text: root.subtext;
             color: Theme.text-muted;
             font-size: Theme.font-xs;
-            overflow: elide;
+            wrap: word-wrap;
         }
     }
 }
@@ -571,36 +640,43 @@ export component CalloutBanner inherits Rectangle {
     in property <color> accent: Theme.accent-amber;
     in property <color> text-color: root.accent;
     in property <color> bg: Theme.accent-amber-soft;
+    in property <AccessibleLiveness> live-region: AccessibleLiveness.polite;
+    in property <string> accessible-prefix: "";
     callback action-clicked();
     callback secondary-action-clicked();
     callback primary-action-clicked();
 
-    accessible-role: region;
-    accessible-label: root.code-label != "" ? "Error \{root.code-label}" : "Notice";
+    property <string> resolved-accessible-label: root.code-label != ""
+        ? "\{root.code-label}: \{root.message}"
+        : (root.accessible-prefix != "" ? "\{root.accessible-prefix}: \{root.message}" : root.message);
+
     vertical-stretch: 0;
     background: root.bg;
     border-color: root.accent;
     border-width: 1px;
     border-radius: Theme.radius-md;
+    accessible-role: region;
+    accessible-label: root.resolved-accessible-label;
+    accessible-live-region: root.live-region;
 
     HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 16px;
-        padding-top: 12px;
-        padding-bottom: 12px;
-        spacing: 14px;
+        padding-left: Theme.space-lg;
+        padding-right: Theme.space-lg;
+        padding-top: Theme.space-sm;
+        padding-bottom: Theme.space-sm;
+        spacing: Theme.space-md;
         alignment: space-between;
 
         HorizontalLayout {
-            spacing: 12px;
+            spacing: Theme.space-sm;
             horizontal-stretch: 1;
             alignment: start;
 
             if root.show-alert-icon : Rectangle {
                 accessible-role: none;
-                width: 24px;
-                height: 24px;
-                border-radius: 12px;
+                width: 20px;
+                height: 20px;
+                border-radius: Theme.radius-pill;
                 border-width: 1.5px;
                 border-color: root.accent;
                 background: transparent;
@@ -618,7 +694,7 @@ export component CalloutBanner inherits Rectangle {
             }
 
             VerticalLayout {
-                spacing: 3px;
+                spacing: Theme.space-xs;
                 alignment: center;
                 horizontal-stretch: 1;
 
@@ -627,7 +703,6 @@ export component CalloutBanner inherits Rectangle {
                     color: root.accent;
                     font-size: Theme.font-xs;
                     font-weight: 700;
-                    letter-spacing: 0.6px;
                 }
 
                 Text {
@@ -638,12 +713,14 @@ export component CalloutBanner inherits Rectangle {
                     wrap: word-wrap;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
+                    accessible-label: root.resolved-accessible-label;
+                    accessible-live-region: root.live-region;
                 }
             }
         }
 
         if root.secondary-action-label != "" || root.primary-action-label != "" || root.action-label != "" : HorizontalLayout {
-            spacing: 8px;
+            spacing: Theme.space-sm;
             alignment: end;
 
             if root.secondary-action-label != "" : ActionButton {
@@ -672,6 +749,58 @@ export component CalloutBanner inherits Rectangle {
     }
 }
 
+export component LiveStatusText inherits Rectangle {
+    in property <string> text;
+    in property <color> text-color: Theme.text-secondary;
+    in property <length> font-size: Theme.font-sm;
+    in property <int> font-weight: 400;
+    in property <TextWrap> wrap: word-wrap;
+    in property <TextVerticalAlignment> vertical-alignment: top;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <TextOverflow> overflow: clip;
+    in property <AccessibleLiveness> live-region: AccessibleLiveness.polite;
+    in property <string> accessible-name: "";
+    in property <bool> collapse-when-empty: false;
+    in property <length> top-gap: 0px;
+
+    property <bool> is-collapsed: root.collapse-when-empty && root.text == "";
+
+    background: transparent;
+    clip: root.is-collapsed;
+    vertical-stretch: 0;
+    min-height: root.is-collapsed ? 0px : content.min-height;
+    preferred-height: root.is-collapsed ? 0px : content.preferred-height;
+    max-height: root.is-collapsed ? 0px : 100000px;
+
+    content := VerticalLayout {
+        padding-top: root.is-collapsed ? 0px : root.top-gap;
+        padding-bottom: 0px;
+        padding-left: 0px;
+        padding-right: 0px;
+
+        Text {
+            text: root.text;
+            color: root.text-color;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            wrap: root.wrap;
+            vertical-alignment: root.vertical-alignment;
+            horizontal-alignment: root.horizontal-alignment;
+            overflow: root.overflow;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.accessible-name != "" ? root.accessible-name : root.text;
+            accessible-live-region: root.live-region;
+        }
+    }
+}
+
+export component RequiredFieldsLegend inherits Text {
+    text: "* Required field";
+    color: Theme.text-muted;
+    font-size: Theme.font-xs;
+    wrap: word-wrap;
+}
+
 component FieldLabelBlock inherits VerticalLayout {
     in property <string> label;
     in property <string> hint: "";
@@ -684,7 +813,7 @@ component FieldLabelBlock inherits VerticalLayout {
     in property <color> label-trailing-color: Theme.text-muted;
     in property <bool> stacked: false;
 
-    spacing: 2px;
+    spacing: Theme.space-xs;
     alignment: root.stacked ? start : center;
 
     HorizontalLayout {
@@ -718,7 +847,6 @@ component FormFieldLayout inherits VerticalLayout {
     in property <bool> required: false;
     in property <string> accessible-name-override: "";
     in property <bool> stacked: false;
-    in property <bool> hide-visual-label: false;
     in property <bool> show-hint: true;
     in property <length> label-width: 0px;
     in property <color> label-color: Theme.text-secondary;
@@ -729,18 +857,19 @@ component FormFieldLayout inherits VerticalLayout {
     in property <length> row-spacing: Theme.space-md;
     in property <length> input-width: 0px;
     in property <length> control-spacing: Theme.space-sm;
+    in property <LayoutAlignment> row-alignment: LayoutAlignment.start;
 
     out property <string> computed-accessible-label:
         root.accessible-name-override != ""
             ? root.accessible-name-override
             : (root.required ? "\{root.label} (required)" : root.label);
 
-    spacing: root.stacked ? 4px : 0px;
+    spacing: root.stacked ? Theme.space-xs : 0px;
     alignment: start;
     vertical-stretch: 0;
     horizontal-stretch: root.input-width > 0px ? 0 : 1;
 
-    if root.stacked && !root.hide-visual-label && root.label != "" : FieldLabelBlock {
+    if root.stacked && root.label != "" : FieldLabelBlock {
         label: root.label;
         hint: root.hint;
         required: root.required;
@@ -754,10 +883,10 @@ component FormFieldLayout inherits VerticalLayout {
     }
 
     HorizontalLayout {
-        spacing: (!root.stacked && !root.hide-visual-label && root.label != "") ? root.row-spacing : 0px;
-        alignment: start;
+        spacing: (!root.stacked && root.label != "") ? root.row-spacing : 0px;
+        alignment: root.row-alignment;
 
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width > 0px : FieldLabelBlock {
+        if !root.stacked && root.label != "" && root.label-width > 0px : FieldLabelBlock {
             width: root.label-width;
             label: root.label;
             hint: root.hint;
@@ -769,7 +898,7 @@ component FormFieldLayout inherits VerticalLayout {
             stacked: false;
         }
 
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width <= 0px : FieldLabelBlock {
+        if !root.stacked && root.label != "" && root.label-width <= 0px : FieldLabelBlock {
             label: root.label;
             hint: root.hint;
             required: root.required;
@@ -782,7 +911,7 @@ component FormFieldLayout inherits VerticalLayout {
 
         HorizontalLayout {
             spacing: root.control-spacing;
-            alignment: start;
+            alignment: root.row-alignment;
             horizontal-stretch: root.input-width > 0px ? 0 : 1;
 
             @children
@@ -796,7 +925,6 @@ export component LabeledLineEdit inherits VerticalLayout {
     in property <bool> required: false;
     in property <string> accessible-name-override: "";
     in property <bool> stacked: false;
-    in property <bool> hide-visual-label: false;
     in property <bool> show-hint: true;
     in property <length> label-width: 0px;
     in property <color> label-color: Theme.text-secondary;
@@ -809,10 +937,17 @@ export component LabeledLineEdit inherits VerticalLayout {
     in property <InputType> input-type: InputType.text;
     in property <bool> enabled: true;
     in property <bool> read-only: false;
+    in property <string> error-text: "";
     in-out property <string> text;
     callback edited(string);
     callback accepted(string);
 
+    property <string> computed-accessible-description:
+        root.error-text != ""
+            ? (root.hint != "" ? "\{root.hint} Error: \{root.error-text}" : "Error: \{root.error-text}")
+            : root.hint;
+
+    spacing: root.error-text != "" ? Theme.space-xs : 0px;
     alignment: start;
     vertical-stretch: 0;
     horizontal-stretch: root.input-width > 0px ? 0 : 1;
@@ -823,7 +958,6 @@ export component LabeledLineEdit inherits VerticalLayout {
         required: root.required;
         accessible-name-override: root.accessible-name-override;
         stacked: root.stacked;
-        hide-visual-label: root.hide-visual-label;
         show-hint: root.show-hint;
         label-width: root.label-width;
         label-color: root.label-color;
@@ -831,24 +965,47 @@ export component LabeledLineEdit inherits VerticalLayout {
         label-font-weight: root.label-font-weight;
         row-spacing: root.row-spacing;
         input-width: root.input-width;
+        row-alignment: root.input-width > 0px ? LayoutAlignment.start : LayoutAlignment.stretch;
 
-        LineEdit {
+        Rectangle {
             height: root.input-height;
             min-width: root.input-width > 0px ? root.input-width : 0px;
             max-width: root.input-width > 0px ? root.input-width : 100000px;
             horizontal-stretch: root.input-width > 0px ? 0 : 1;
-            placeholder-text: root.placeholder-text;
-            input-type: root.input-type;
-            enabled: root.enabled;
-            read-only: root.read-only;
-            text <=> root.text;
-            accessible-label: field.computed-accessible-label;
-            accessible-description: root.hint;
-            edited(val) => { root.edited(val); }
-            accepted(val) => { root.accepted(val); }
+            border-color: root.error-text != "" ? Theme.accent-red : transparent;
+            border-width: root.error-text != "" ? 1.5px : 0px;
+            border-radius: Theme.radius-sm;
+            background: transparent;
+
+            HorizontalLayout {
+                padding: root.error-text != "" ? Theme.space-xs : 0px;
+
+                LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: root.placeholder-text;
+                    input-type: root.input-type;
+                    enabled: root.enabled;
+                    read-only: root.read-only;
+                    text <=> root.text;
+                    accessible-label: field.computed-accessible-label;
+                    accessible-description: root.computed-accessible-description;
+                    edited(val) => { root.edited(val); }
+                    accepted(val) => { root.accepted(val); }
+                }
+            }
         }
 
         @children
+    }
+
+    if root.error-text != "" : Text {
+        text: "Error: \{root.error-text}";
+        color: Theme.accent-red;
+        font-size: Theme.font-xs;
+        font-weight: 600;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+        accessible-live-region: AccessibleLiveness.assertive;
     }
 }
 
@@ -858,7 +1015,6 @@ export component LabeledComboBox inherits VerticalLayout {
     in property <bool> required: false;
     in property <string> accessible-name-override: "";
     in property <bool> stacked: false;
-    in property <bool> hide-visual-label: false;
     in property <bool> show-hint: true;
     in property <length> label-width: 0px;
     in property <color> label-color: Theme.text-secondary;
@@ -884,7 +1040,6 @@ export component LabeledComboBox inherits VerticalLayout {
         required: root.required;
         accessible-name-override: root.accessible-name-override;
         stacked: root.stacked;
-        hide-visual-label: root.hide-visual-label;
         show-hint: root.show-hint;
         label-width: root.label-width;
         label-color: root.label-color;
@@ -918,7 +1073,6 @@ export component LabeledSlider inherits VerticalLayout {
     in property <bool> required: false;
     in property <string> accessible-name-override: "";
     in property <bool> stacked: false;
-    in property <bool> hide-visual-label: false;
     in property <bool> show-hint: true;
     in property <length> label-width: 0px;
     in property <color> label-color: Theme.text-secondary;
@@ -943,7 +1097,6 @@ export component LabeledSlider inherits VerticalLayout {
         required: root.required;
         accessible-name-override: root.accessible-name-override;
         stacked: root.stacked;
-        hide-visual-label: root.hide-visual-label;
         show-hint: root.show-hint;
         label-width: root.label-width;
         label-color: root.label-color;
@@ -978,7 +1131,7 @@ export component ProgressBar inherits Rectangle {
     in property <color> fill-color: Theme.accent-sky;
 
     height: 8px;
-    border-radius: 4px;
+    border-radius: Theme.radius-xs;
     background: Theme.bg-input;
     clip: true;
 
@@ -1002,6 +1155,7 @@ export component ProgressBar inherits Rectangle {
 export component AccessibleToast inherits Rectangle {
     in property <string> message;
     in property <bool> ok: true;
+    out property <bool> has-dismiss-focus: dismiss-btn.has-focus;
     callback dismiss();
     callback paused-changed(bool);
 
@@ -1010,14 +1164,12 @@ export component AccessibleToast inherits Rectangle {
         root.paused-changed(root.is-paused);
     }
 
-    width: 380px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
     height: max(48px, toast-content.preferred-height);
     background: root.ok ? Theme.accent-green-soft : Theme.accent-red-soft;
     border-color: root.ok ? Theme.accent-green : Theme.accent-red;
     border-width: 1px;
-    border-radius: Theme.radius-md;
-    drop-shadow-blur: 14px;
-    drop-shadow-color: #00000088;
 
     accessible-role: region;
     accessible-label: (root.ok ? "Success: " : "Error: ") + root.message;
@@ -1025,35 +1177,566 @@ export component AccessibleToast inherits Rectangle {
 
     toast-ta := TouchArea { }
 
-    toast-content := HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 10px;
-        padding-top: 10px;
-        padding-bottom: 10px;
-        spacing: 10px;
-        alignment: space-between;
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
 
-        Text {
-            text: (root.ok ? "✓ " : "✕ ") + root.message;
-            color: root.ok ? Theme.accent-green : Theme.accent-red;
-            font-size: Theme.font-sm;
-            font-weight: 700;
-            wrap: word-wrap;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-            accessible-label: root.message;
-            accessible-live-region: root.ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+
+        toast-content := HorizontalLayout {
+            padding-left: Theme.space-lg;
+            padding-right: Theme.space-lg;
+            padding-top: Theme.space-sm;
+            padding-bottom: Theme.space-sm;
+            spacing: Theme.space-md;
+            alignment: space-between;
+
+            Text {
+                text: (root.ok ? "OK: " : "Error: ") + root.message;
+                color: root.ok ? Theme.accent-green : Theme.accent-red;
+                font-size: Theme.font-sm;
+                font-weight: 700;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                accessible-label: root.message;
+                accessible-live-region: root.ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                dismiss-btn := ActionButton {
+                    text: "Dismiss (Esc)";
+                    accessible-name: "Dismiss notification (Escape)";
+                    variant: "secondary";
+                    min-height: 28px;
+                    compact: true;
+                    clicked => { root.dismiss(); }
+                }
+            }
+        }
+    }
+}
+
+export component ConfirmActionModal inherits Rectangle {
+    in property <string> title: "Confirm Action";
+    in property <string> target-header: "TARGET CLOUD RESOURCE";
+    in property <string> target-name: "";
+    in property <string> target-source: "";
+    in property <bool> target-is-selected: false;
+    in property <string> target-location-label: "Zone:";
+    in property <string> target-location: "";
+    in property <string> target-rate-label: "Estimated Rate:";
+    in property <string> target-rate: "";
+    in property <string> target-instance-id: "";
+    in property <string> impact: "";
+    in property <string> impact-checked: "";
+    in property <string> confirm-label: "Confirm";
+    in property <string> confirm-label-checked: "";
+    in property <string> confirm-variant: "primary"; // "success" | "primary" | "danger"
+    in property <bool> show-checkbox: false;
+    in property <string> checkbox-label: "";
+    in-out property <bool> checkbox-checked: false;
+
+    callback cancel();
+    callback confirm();
+
+    property <bool> is-danger: root.confirm-variant == "danger";
+    property <color> accent-color: root.is-danger ? Theme.accent-red : Theme.accent-sky;
+    property <string> active-impact:
+        (root.show-checkbox && root.checkbox-checked && root.impact-checked != "")
+            ? root.impact-checked
+            : root.impact;
+    property <string> active-confirm-label:
+        (root.show-checkbox && root.checkbox-checked && root.confirm-label-checked != "")
+            ? root.confirm-label-checked
+            : root.confirm-label;
+
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay-scrim;
+
+    init => {
+        cancel-btn.focus-button();
+    }
+
+    TouchArea {
+        clicked => {
+            if (!cancel-btn.has-focus && !confirm-btn.has-focus) {
+                cancel-btn.focus-button();
+            }
+        }
+    }
+
+    modal-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancel();
+                return accept;
+            }
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+                    if (root.show-checkbox) {
+                        if (cancel-btn.has-focus) {
+                            option-checkbox.focus();
+                        } else if (confirm-btn.has-focus) {
+                            cancel-btn.focus-button();
+                        } else {
+                            confirm-btn.focus-button();
+                        }
+                    } else {
+                        if (cancel-btn.has-focus) {
+                            confirm-btn.focus-button();
+                        } else {
+                            cancel-btn.focus-button();
+                        }
+                    }
+                    return accept;
+                }
+                if (event.text == Key.Tab) {
+                    if (root.show-checkbox) {
+                        if (cancel-btn.has-focus) {
+                            confirm-btn.focus-button();
+                        } else if (confirm-btn.has-focus) {
+                            option-checkbox.focus();
+                        } else {
+                            cancel-btn.focus-button();
+                        }
+                    } else {
+                        if (cancel-btn.has-focus) {
+                            confirm-btn.focus-button();
+                        } else {
+                            cancel-btn.focus-button();
+                        }
+                    }
+                    return accept;
+                }
+            }
+            return reject;
         }
 
         VerticalLayout {
             alignment: center;
-            dismiss-btn := ActionButton {
-                text: "×";
-                accessible-name: "Dismiss notification";
-                variant: "ghost";
-                height: 28px;
-                compact: true;
-                clicked => { root.dismiss(); }
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: max(240px, min(560px, root.width - 48px));
+                    vertical-stretch: 0;
+                    background: Theme.bg-card;
+                    border-color: root.accent-color;
+                    border-width: 1px;
+                    border-radius: Theme.radius-lg;
+                    clip: true;
+
+                    accessible-role: groupbox;
+                    accessible-label: root.title;
+                    accessible-description: root.active-impact;
+
+                    VerticalLayout {
+                        spacing: 0px;
+                        alignment: start;
+
+                        Rectangle {
+                            height: 3px;
+                            background: root.accent-color;
+                        }
+
+                        VerticalLayout {
+                            padding: Theme.space-xl;
+                            spacing: Theme.space-md;
+                            alignment: start;
+
+                            SectionHeading {
+                                text: root.title;
+                                level: 2;
+                            }
+
+                            // Target Resource Identity Box
+                            Rectangle {
+                                background: Theme.bg-input;
+                                border-color: root.is-danger ? Theme.accent-red : Theme.border-subtle;
+                                border-width: 1px;
+                                border-radius: Theme.radius-sm;
+                                vertical-stretch: 0;
+
+                                VerticalLayout {
+                                    padding: Theme.space-md;
+                                    spacing: Theme.space-sm;
+
+                                    Text {
+                                        text: root.target-header;
+                                        color: root.accent-color;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 700;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: Theme.space-sm;
+                                        Text {
+                                            text: "Name:";
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.target-name != "" ? root.target-name : "—";
+                                            color: Theme.text-primary;
+                                            font-size: Theme.font-sm;
+                                            font-weight: 700;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        if root.target-source != "" : Text {
+                                            text: root.target-source;
+                                            color: root.target-is-selected ? Theme.accent-sky : Theme.text-muted;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                        }
+                                    }
+
+                                    if root.target-location != "" : HorizontalLayout {
+                                        spacing: Theme.space-sm;
+                                        Text {
+                                            text: root.target-location-label;
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.target-location;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    if root.target-rate != "" : HorizontalLayout {
+                                        spacing: Theme.space-sm;
+                                        Text {
+                                            text: root.target-rate-label;
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.target-rate;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                            horizontal-stretch: 1;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    if root.target-instance-id != "" : HorizontalLayout {
+                                        spacing: Theme.space-sm;
+                                        Text {
+                                            text: "Instance ID:";
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.target-instance-id;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-xs;
+                                            font-family: Theme.font-mono;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.active-impact != "" : Text {
+                                text: root.active-impact;
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-body;
+                                wrap: word-wrap;
+                            }
+
+                            VerticalLayout {
+                                spacing: 0px;
+
+                                Rectangle {
+                                    visible: root.show-checkbox;
+                                    height: root.show-checkbox ? self.preferred-height : 0px;
+                                    clip: true;
+                                    background: Theme.bg-input;
+                                    border-color: root.checkbox-checked ? Theme.accent-red : Theme.border-subtle;
+                                    border-width: root.show-checkbox ? 1px : 0px;
+                                    border-radius: Theme.radius-sm;
+                                    vertical-stretch: 0;
+
+                                    HorizontalLayout {
+                                        padding: root.show-checkbox ? Theme.space-sm : 0px;
+                                        option-checkbox := CheckBox {
+                                            enabled: root.show-checkbox;
+                                            text: root.checkbox-label;
+                                            checked <=> root.checkbox-checked;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: root.show-checkbox ? Theme.space-md : 0px;
+                                    background: transparent;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.space-sm;
+                                    alignment: end;
+
+                                    cancel-btn := ActionButton {
+                                        text: "Cancel";
+                                        variant: "secondary";
+                                        clicked => { root.cancel(); }
+                                    }
+                                    confirm-btn := ActionButton {
+                                        text: root.active-confirm-label;
+                                        variant: root.confirm-variant;
+                                        clicked => { root.confirm(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component Section inherits Rectangle {
+    in property <string> heading: "";
+    in property <string> subtitle: "";
+    in property <int> heading-level: 3;
+    in property <string> accessible-title: root.heading;
+    in property <bool> show-divider: true;
+
+    background: transparent;
+    border-width: 0px;
+    vertical-stretch: 0;
+
+    accessible-role: groupbox;
+    accessible-label: root.accessible-title;
+
+    VerticalLayout {
+        padding-top: 0px;
+        padding-bottom: 0px;
+        spacing: Theme.space-md;
+        alignment: start;
+
+        if root.heading != "" : VerticalLayout {
+            spacing: Theme.space-xs;
+            SectionHeading {
+                text: root.heading;
+                level: root.heading-level;
+            }
+            if root.subtitle != "" : Text {
+                text: root.subtitle;
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+        }
+
+        @children
+
+        if root.show-divider : Divider { }
+    }
+}
+
+export component InsetPanel inherits Rectangle {
+    in property <color> bg: Theme.bg-input;
+
+    background: root.bg;
+    border-width: 0px;
+    border-radius: Theme.radius-sm;
+    vertical-stretch: 0;
+}
+
+export component InlineStatus inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> accent: Theme.accent-sky;
+    in property <color> text-color: root.accent;
+    in property <bool> show-dot: true;
+
+    spacing: Theme.space-xs;
+    alignment: start;
+    vertical-stretch: 0;
+
+    if root.show-dot : VerticalLayout {
+        alignment: center;
+        Rectangle {
+            accessible-role: none;
+            width: 6px;
+            height: 6px;
+            border-radius: Theme.radius-pill;
+            background: root.accent;
+        }
+    }
+
+    Text {
+        text: root.text;
+        color: root.text-color;
+        font-size: Theme.font-xs;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+}
+
+export component DisclosureSection inherits Rectangle {
+    in property <string> title;
+    in property <string> summary: "";
+    in property <string> badge: "";
+    in property <color> badge-accent: Theme.accent-sky;
+    in property <color> badge-bg: Theme.accent-sky-soft;
+    in-out property <bool> expanded: false;
+    in property <bool> force-expanded: false;
+    in property <color> surface: Theme.bg-input;
+    out property <bool> has-focus: fs.has-focus;
+
+    property <bool> is-expanded: root.expanded || root.force-expanded;
+
+    forward-focus: fs;
+
+    background: root.surface;
+    border-color: Theme.border-subtle;
+    border-width: 1px;
+    border-radius: Theme.radius-md;
+    vertical-stretch: 0;
+
+    VerticalLayout {
+        spacing: 0px;
+        alignment: start;
+
+        Rectangle {
+            min-height: 40px;
+            vertical-stretch: 0;
+            background: ta.has-hover ? Theme.bg-hover : transparent;
+            border-radius: Theme.radius-md;
+
+            animate background { duration: 150ms; easing: ease-out; }
+
+            accessible-role: button;
+            accessible-label: root.title;
+            accessible-description: root.summary != ""
+                ? (root.is-expanded ? "Expanded — \{root.summary}" : "Collapsed — \{root.summary}")
+                : (root.is-expanded ? "Expanded" : "Collapsed");
+            accessible-action-default => {
+                root.expanded = !root.expanded;
+            }
+
+            fs := FocusScope {
+                x: 0px;
+                width: 0px;
+                key-pressed(event) => {
+                    if (event.text == Key.Return || event.text == Key.Space) {
+                        root.expanded = !root.expanded;
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            FocusRing {
+                active: fs.has-focus;
+                radius: parent.border-radius;
+            }
+
+            ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.expanded = !root.expanded;
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: Theme.space-md;
+                padding-right: Theme.space-md;
+                padding-top: Theme.space-sm;
+                padding-bottom: Theme.space-sm;
+                spacing: Theme.space-sm;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    horizontal-stretch: 1;
+                    alignment: start;
+
+                    Text {
+                        accessible-role: none;
+                        text: root.is-expanded ? "v" : ">";
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-sm;
+                        font-weight: 700;
+                        width: 14px;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        accessible-role: none;
+                        text: root.title;
+                        color: Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    if root.summary != "" : Text {
+                        accessible-role: none;
+                        text: root.summary;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                if root.badge != "" : StatusPill {
+                    text: root.badge;
+                    accent: root.badge-accent;
+                    bg: root.badge-bg;
+                }
+            }
+        }
+
+        if root.is-expanded : Divider { }
+
+        Rectangle {
+            clip: true;
+            visible: root.is-expanded;
+            height: root.is-expanded ? body-layout.preferred-height : 0px;
+            vertical-stretch: 0;
+
+            body-layout := VerticalLayout {
+                width: 100%;
+                padding: Theme.space-md;
+                spacing: Theme.space-md;
+                alignment: start;
+
+                @children
             }
         }
     }

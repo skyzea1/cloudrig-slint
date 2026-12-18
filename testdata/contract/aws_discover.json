@@ -1,0 +1,43 @@
+{
+  "provider": "aws",
+  "sync_status": "",
+  "regions": [
+    "ap-southeast-1",
+    "us-east-1"
+  ],
+  "presets": [
+    {
+      "machine_type": "g4dn.xlarge",
+      "gpu_label": "NVIDIA T4 (16 GB VRAM, 4 vCPU / 16 GB)",
+      "gpu_count": 1,
+      "vcpu": 4,
+      "ram_gb": 16,
+      "est_spot_usd_per_hour": 0.19,
+      "est_ondemand_usd_per_hour": 0.74,
+      "live_price": true,
+      "in_region": true
+    }
+  ],
+  "instances": [
+    {
+      "name": "cloudrig-aws-t4",
+      "instance_id": "i-0abc1234567890def",
+      "status": "RUNNING",
+      "machine_type": "g4dn.xlarge",
+      "external_ip": "198.51.100.24",
+      "spot": true
+    }
+  ],
+  "disks": [
+    {
+      "name": "vol-0123456789abcdef0",
+      "size_gb": "150",
+      "type": "gp3",
+      "status": "in-use"
+    }
+  ],
+  "usd_to_myr": 4.45,
+  "warnings": [
+    "Sample AWS discovery warning"
+  ]
+}

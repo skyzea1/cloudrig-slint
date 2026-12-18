@@ -1,8 +1,9 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, StatusPill, TargetBadge, ActionButton, MetricTile, LabeledComboBox, LabeledSlider, ProgressBar } from "../components.slint";
+import { Card, SectionHeading, StatusPill, TargetBadge, ActionButton, MetricTile, LiveStatusText, LabeledComboBox, LabeledSlider, ProgressBar } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
+    in property <bool> compact: false;
     spacing: Theme.space-md;
     alignment: start;
 
@@ -10,7 +11,7 @@ export component SpendingTab inherits VerticalLayout {
     Card {
         accessible-title: "Monthly Cost & Streaming Egress Estimator";
 
-        HorizontalLayout {
+        if !root.compact : HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
@@ -25,7 +26,27 @@ export component SpendingTab inherits VerticalLayout {
                 hint: "Choose which VM configuration to estimate monthly costs for.";
                 show-hint: false;
                 row-spacing: Theme.space-sm;
-                input-width: 280px;
+                input-height: 32px;
+                model: AppState.estimator-vm-options;
+                current-index <=> AppState.selected-estimator-vm-index;
+                selected => { AppLogic.select-estimator-vm(self.current-index); }
+            }
+        }
+
+        if root.compact : VerticalLayout {
+            spacing: Theme.space-sm;
+
+            SectionHeading {
+                text: "Monthly Cost & Streaming Egress Estimator";
+                level: 2;
+            }
+
+            LabeledComboBox {
+                stacked: true;
+                label: "Target VM";
+                accessible-name-override: "Target VM";
+                hint: "Choose which VM configuration to estimate monthly costs for.";
+                show-hint: false;
                 input-height: 32px;
                 model: AppState.estimator-vm-options;
                 current-index <=> AppState.selected-estimator-vm-index;
@@ -55,7 +76,34 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
+        if !root.compact : HorizontalLayout {
+            spacing: Theme.space-sm;
+
+            MetricTile {
+                label: "GPU COMPUTE";
+                value: AppState.monthly-compute-text;
+                subtext: AppState.monthly-compute-sub;
+            }
+            MetricTile {
+                label: "PERSISTENT DISK";
+                value: AppState.monthly-disk-text;
+                subtext: AppState.monthly-disk-sub;
+            }
+            MetricTile {
+                label: "STREAM EGRESS";
+                value: AppState.monthly-egress-text;
+                subtext: AppState.monthly-egress-sub;
+                value-color: AppState.monthly-egress-free ? Theme.accent-green : Theme.accent-amber;
+            }
+            MetricTile {
+                label: "EST. MONTHLY TOTAL";
+                value: AppState.monthly-total-text;
+                subtext: AppState.fx-rate-sub;
+                value-color: Theme.accent-sky;
+            }
+        }
+
+        if root.compact : VerticalLayout {
             spacing: Theme.space-sm;
 
             MetricTile {
@@ -108,9 +156,9 @@ export component SpendingTab inherits VerticalLayout {
                     text: AppState.cloud-sync-state == "syncing"
                         ? "Syncing..."
                         : AppState.cloud-sync-state == "error"
-                            ? "● Sync Failed"
+                            ? "Sync Failed"
                             : AppState.cloud-sync-state == "partial"
-                                ? "● Partial Sync"
+                                ? "Partial Sync"
                                 : "\{AppState.active-vm-count} Running";
                     accent: AppState.cloud-sync-state == "syncing"
                         ? Theme.accent-sky
@@ -152,7 +200,7 @@ export component SpendingTab inherits VerticalLayout {
             border-radius: Theme.radius-md;
 
             HorizontalLayout {
-                padding: 12px;
+                padding: Theme.space-md;
                 spacing: Theme.space-md;
                 alignment: space-between;
 
@@ -185,7 +233,7 @@ export component SpendingTab inherits VerticalLayout {
             border-radius: Theme.radius-md;
 
             HorizontalLayout {
-                padding: 10px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-md;
                 alignment: space-between;
 
@@ -193,7 +241,7 @@ export component SpendingTab inherits VerticalLayout {
                     text: AppState.cloud-sync-error != ""
                         ? "Partial sync: \{AppState.cloud-sync-error}"
                         : "Some \{AppState.provider-short} cloud data could not be refreshed. Showing available resources.";
-                    color: #FDE68A;
+                    color: Theme.accent-amber;
                     font-size: Theme.font-sm;
                     wrap: word-wrap;
                     vertical-alignment: center;
@@ -225,7 +273,7 @@ export component SpendingTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             HorizontalLayout {
-                padding: 10px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-sm;
                 alignment: space-between;
 
@@ -240,20 +288,20 @@ export component SpendingTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: "\{vm.name}  (\{vm.machine-type})";
                             color: Theme.text-primary;
                             font-size: Theme.font-sm;
                             font-weight: 700;
-                            overflow: elide;
+                            wrap: word-wrap;
                         }
                         Text {
                             text: vm.ip != "" ? "\{vm.location}  ·  IP: \{vm.ip}" : vm.location;
                             color: Theme.text-muted;
                             font-size: Theme.font-xs;
-                            overflow: elide;
+                            wrap: word-wrap;
                         }
                     }
                 }
@@ -277,12 +325,14 @@ export component SpendingTab inherits VerticalLayout {
                     }
                     if !vm.selected : ActionButton {
                         text: "Manage";
+                        accessible-name: "Manage \{vm.name}";
                         compact: true;
                         clicked => { AppLogic.select-active-vm(vm.name); }
                     }
 
                     if vm.running : ActionButton {
                         text: "Stop";
+                        accessible-name: "Stop \{vm.name}";
                         variant: "warning";
                         compact: true;
                         enabled: !AppState.vm-action-busy && AppState.backend-ok;
@@ -303,11 +353,11 @@ export component SpendingTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
+                padding: Theme.space-md;
+                spacing: Theme.space-sm;
 
                 VerticalLayout {
-                    spacing: 2px;
+                    spacing: Theme.space-xs;
                     Text {
                         text: "Selected VM Cost Estimate — \{AppState.selected-vm-name}";
                         color: Theme.text-primary;
@@ -322,7 +372,27 @@ export component SpendingTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
+                if !root.compact : HorizontalLayout {
+                    spacing: Theme.space-sm;
+
+                    MetricTile {
+                        label: "HOURLY RATE";
+                        value: AppState.selected-vm-hourly-text;
+                        value-color: Theme.accent-sky;
+                    }
+                    MetricTile {
+                        label: "CURRENT USAGE";
+                        value: AppState.selected-vm-usage-note;
+                    }
+                    MetricTile {
+                        label: "EST. MONTHLY TOTAL";
+                        value: AppState.selected-vm-monthly-text;
+                        subtext: AppState.monthly-hours-label;
+                        value-color: Theme.accent-green;
+                    }
+                }
+
+                if root.compact : VerticalLayout {
                     spacing: Theme.space-sm;
 
                     MetricTile {
@@ -410,7 +480,7 @@ export component SpendingTab inherits VerticalLayout {
         }
 
         if AppState.provider-index == 0 && AppState.has-gcp-spend : VerticalLayout {
-            spacing: 6px;
+            spacing: Theme.space-sm;
 
             HorizontalLayout {
                 spacing: Theme.space-md;
@@ -457,13 +527,18 @@ export component SpendingTab inherits VerticalLayout {
         if AppState.provider-index == 1 && AppState.has-aws-spend && AppState.aws-spend-available : HorizontalLayout {
             spacing: Theme.space-md;
             alignment: start;
+            accessible-role: region;
+            accessible-label: "Live AWS spend: \{AppState.aws-spend-total} \{AppState.aws-spend-period}";
+            accessible-live-region: AccessibleLiveness.polite;
 
-            Text {
+            LiveStatusText {
                 text: AppState.aws-spend-total;
-                color: Theme.accent-green;
+                text-color: Theme.accent-green;
                 font-size: Theme.font-title;
                 font-weight: 700;
+                wrap: no-wrap;
                 vertical-alignment: center;
+                live-region: AccessibleLiveness.polite;
             }
             Text {
                 text: AppState.aws-spend-period;
@@ -473,16 +548,16 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        if AppState.provider-index == 1 && AppState.has-aws-spend && !AppState.aws-spend-available : Text {
+        if AppState.provider-index == 1 && AppState.has-aws-spend && !AppState.aws-spend-available : LiveStatusText {
             text: AppState.aws-spend-note;
-            color: Theme.accent-amber;
+            text-color: Theme.accent-amber;
             font-size: Theme.font-sm;
-            wrap: word-wrap;
+            live-region: AccessibleLiveness.polite;
         }
 
         // Monthly Budget Progress Bar (shown for both GCP and AWS when MONTHLY_BUDGET_USD > 0)
         if AppState.has-monthly-budget : VerticalLayout {
-            spacing: 6px;
+            spacing: Theme.space-sm;
 
             HorizontalLayout {
                 alignment: space-between;
@@ -554,10 +629,10 @@ export component SpendingTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 8px;
-                padding-bottom: 8px;
+                padding-left: Theme.space-md;
+                padding-right: Theme.space-md;
+                padding-top: Theme.space-sm;
+                padding-bottom: Theme.space-sm;
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
@@ -597,7 +672,7 @@ export component SpendingTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             HorizontalLayout {
-                padding: 10px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-sm;
                 alignment: space-between;
 
@@ -612,7 +687,7 @@ export component SpendingTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
 
                         Text {
@@ -620,7 +695,7 @@ export component SpendingTab inherits VerticalLayout {
                             color: Theme.text-primary;
                             font-size: Theme.font-sm;
                             font-weight: 700;
-                            overflow: elide;
+                            wrap: word-wrap;
                         }
                         Text {
                             text: d.location != ""
@@ -628,7 +703,7 @@ export component SpendingTab inherits VerticalLayout {
                                 : "\{d.disk-type}  ·  \{d.status}";
                             color: Theme.text-muted;
                             font-size: Theme.font-xs;
-                            overflow: elide;
+                            wrap: word-wrap;
                         }
                     }
                 }
@@ -671,7 +746,7 @@ export component SpendingTab inherits VerticalLayout {
         }
 
         if AppState.snapshot-rows.length > 0 : VerticalLayout {
-            spacing: 6px;
+            spacing: Theme.space-xs;
             Text {
                 text: AppState.provider-index == 0 ? "GCP Snapshots" : "AWS EBS Snapshots";
                 color: Theme.text-primary;
@@ -686,7 +761,7 @@ export component SpendingTab inherits VerticalLayout {
                 vertical-stretch: 0;
 
                 HorizontalLayout {
-                    padding: 10px;
+                    padding: Theme.space-sm;
                     spacing: Theme.space-sm;
                     alignment: space-between;
 
@@ -701,7 +776,7 @@ export component SpendingTab inherits VerticalLayout {
                         }
 
                         VerticalLayout {
-                            spacing: 2px;
+                            spacing: Theme.space-xs;
                             horizontal-stretch: 1;
 
                             Text {
@@ -709,7 +784,7 @@ export component SpendingTab inherits VerticalLayout {
                                 color: Theme.text-primary;
                                 font-size: Theme.font-sm;
                                 font-weight: 600;
-                                overflow: elide;
+                                wrap: word-wrap;
                             }
                             Text {
                                 text: s.storage-size-text != ""
@@ -717,7 +792,7 @@ export component SpendingTab inherits VerticalLayout {
                                     : "\{s.disk-size-gb} GB  ·  \{s.created-at}";
                                 color: Theme.text-muted;
                                 font-size: Theme.font-xs;
-                                overflow: elide;
+                                wrap: word-wrap;
                             }
                         }
                     }

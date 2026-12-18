@@ -636,6 +636,113 @@ pub struct UpdateInfo {
     pub error: Option<UpdateError>,
 }
 
+/// Expected NDJSON stderr event stream version from `cloudrig --contract`.
+pub const EXPECTED_EVENTS_VERSION: i32 = 7;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContractFlag {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub name: String,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub aliases: Vec<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub value_type: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContractArg {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub name: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub required: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub variadic: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContractEventField {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub name: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub r#type: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub required: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContractEventSchema {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub r#type: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub description: String,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub fields: Vec<ContractEventField>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContractCommand {
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub path: Vec<String>,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub aliases: Vec<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub summary: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub json: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub output_type: String,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub flags: Vec<ContractFlag>,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub args: Vec<ContractArg>,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub subcommands: Vec<ContractCommand>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContractPayload {
+    #[serde(default)]
+    pub events_version: i32,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub global_flags: Vec<ContractFlag>,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub events: Vec<ContractEventSchema>,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub commands: Vec<ContractCommand>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct NdjsonEvent {
     #[serde(default)]
@@ -656,6 +763,12 @@ pub struct NdjsonEvent {
     pub recovery: String,
     #[serde(default)]
     pub detail: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub rc: Option<i32>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub ts: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -764,6 +877,7 @@ pub enum BackendEvent {
         bin_path: String,
         source: BackendSource,
         extract_error: Option<String>,
+        error: Option<String>,
     },
     ClipboardCopied {
         kind: ClipboardCopyKind,
@@ -826,6 +940,11 @@ pub enum BackendEvent {
         error_recovery: Option<ErrorRecovery>,
     },
     DepsLoaded(Vec<DepStatus>),
+    DepsError(String),
+    AwsConfigureResult {
+        ok: bool,
+        message: String,
+    },
     PairingStatusLoaded {
         generation: u64,
         status: PairingStatus,

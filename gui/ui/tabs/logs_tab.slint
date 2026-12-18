@@ -1,9 +1,23 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { SectionHeading, ActionButton, SegmentedOption, StatusPill } from "../components.slint";
+import { SectionHeading, ActionButton, SegmentedBar, SegmentedOption, StatusPill } from "../components.slint";
 
 export component LogsTab inherits VerticalLayout {
+    in property <bool> compact: false;
+    out property <length> logs-viewport-y: logs-list.content-y;
+    out property <length> logs-visible-height: logs-list.visible-height;
+    out property <length> logs-viewport-height: logs-list.content-height;
+    out property <bool> logs-list-has-focus: logs-focus.has-focus;
+
+    pure function logs-min-y() -> length {
+        min(0px, logs-list.visible-height - logs-list.content-height)
+    }
+
+    function set-logs-viewport-y(next-y: length) {
+        logs-list.content-y = max(root.logs-min-y(), min(0px, next-y));
+    }
+
     spacing: Theme.space-md;
     vertical-stretch: 1;
 
@@ -13,7 +27,7 @@ export component LogsTab inherits VerticalLayout {
         vertical-stretch: 0;
 
         VerticalLayout {
-            spacing: 2px;
+            spacing: Theme.space-xs;
             horizontal-stretch: 1;
             SectionHeading {
                 text: "Live System & Backend Logs";
@@ -23,7 +37,7 @@ export component LogsTab inherits VerticalLayout {
                 text: "Unified frontend UI, config persistence, and backend CLI diagnostics · Config: \{AppState.env-path}";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
-                overflow: elide;
+                wrap: word-wrap;
             }
         }
 
@@ -79,38 +93,29 @@ export component LogsTab inherits VerticalLayout {
         spacing: Theme.space-sm;
         vertical-stretch: 0;
 
-        Rectangle {
-            height: 36px;
-            vertical-stretch: 0;
-            background: Theme.bg-card;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
+        SegmentedBar {
+            label: "Log level filter";
+            surface: Theme.bg-card;
 
-            HorizontalLayout {
-                padding: 3px;
-                spacing: 4px;
-
-                SegmentedOption {
-                    text: "All";
-                    active: AppState.log-filter-index == 0;
-                    clicked => { AppLogic.select-log-filter(0); }
-                }
-                SegmentedOption {
-                    text: "Warn / Error";
-                    active: AppState.log-filter-index == 1;
-                    clicked => { AppLogic.select-log-filter(1); }
-                }
-                SegmentedOption {
-                    text: "UI & Config";
-                    active: AppState.log-filter-index == 2;
-                    clicked => { AppLogic.select-log-filter(2); }
-                }
-                SegmentedOption {
-                    text: "Backend CLI";
-                    active: AppState.log-filter-index == 3;
-                    clicked => { AppLogic.select-log-filter(3); }
-                }
+            SegmentedOption {
+                text: "All";
+                active: AppState.log-filter-index == 0;
+                clicked => { AppLogic.select-log-filter(0); }
+            }
+            SegmentedOption {
+                text: "Warn / Error";
+                active: AppState.log-filter-index == 1;
+                clicked => { AppLogic.select-log-filter(1); }
+            }
+            SegmentedOption {
+                text: "UI & Config";
+                active: AppState.log-filter-index == 2;
+                clicked => { AppLogic.select-log-filter(2); }
+            }
+            SegmentedOption {
+                text: "Backend CLI";
+                active: AppState.log-filter-index == 3;
+                clicked => { AppLogic.select-log-filter(3); }
             }
         }
 
@@ -155,18 +160,18 @@ export component LogsTab inherits VerticalLayout {
 
             Rectangle {
                 background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
+                border-color: (logs-focus.enabled && logs-focus.has-focus) ? Theme.accent-sky : Theme.border-subtle;
+                border-width: (logs-focus.enabled && logs-focus.has-focus) ? 2px : 1px;
                 border-radius: Theme.radius-sm;
                 vertical-stretch: 1;
                 min-height: 180px;
                 clip: true;
 
                 if AppState.all-logs.length == 0 : VerticalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    padding-top: 10px;
-                    padding-bottom: 14px;
+                    padding-left: Theme.space-md;
+                    padding-right: Theme.space-md;
+                    padding-top: Theme.space-sm;
+                    padding-bottom: Theme.space-md;
                     alignment: start;
 
                     Text {
@@ -175,46 +180,93 @@ export component LogsTab inherits VerticalLayout {
                             : "No log entries match the selected filter.";
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
-                        font-family: "Consolas";
+                        font-family: Theme.font-mono;
                     }
                 }
 
-                if AppState.all-logs.length > 0 : logs-list := ListView {
+                logs-focus := FocusScope {
                     width: 100%;
                     height: 100%;
+                    enabled: AppState.all-logs.length > 0;
+                    visible: AppState.all-logs.length > 0;
 
-                    for row[idx] in AppState.all-logs : Rectangle {
-                        width: logs-list.visible-width;
-                        background: Math.mod(idx, 2) == 1 ? #111B30 : transparent;
+                    accessible-role: list;
+                    accessible-label: "Live system and backend logs";
+                    accessible-item-count: AppState.all-logs.length;
 
-                        HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 10px;
-                            padding-top: idx == 0 ? 10px : 3px;
-                            padding-bottom: idx == AppState.all-logs.length - 1 ? 14px : 3px;
-                            spacing: Theme.space-sm;
-                            alignment: space-between;
+                    key-pressed(event) => {
+                        if (!self.enabled) {
+                            return reject;
+                        }
+                        if (event.text == Key.DownArrow) {
+                            root.set-logs-viewport-y(logs-list.content-y - 24px);
+                            return accept;
+                        }
+                        if (event.text == Key.UpArrow) {
+                            root.set-logs-viewport-y(logs-list.content-y + 24px);
+                            return accept;
+                        }
+                        if (event.text == Key.PageDown) {
+                            root.set-logs-viewport-y(logs-list.content-y - max(logs-list.visible-height - 24px, 24px));
+                            return accept;
+                        }
+                        if (event.text == Key.PageUp) {
+                            root.set-logs-viewport-y(logs-list.content-y + max(logs-list.visible-height - 24px, 24px));
+                            return accept;
+                        }
+                        if (event.text == Key.Home) {
+                            root.set-logs-viewport-y(0px);
+                            return accept;
+                        }
+                        if (event.text == Key.End) {
+                            root.set-logs-viewport-y(root.logs-min-y());
+                            return accept;
+                        }
+                        return reject;
+                    }
 
-                            Text {
-                                text: row.text;
-                                color: row.level == "error" ? Theme.accent-red
-                                    : row.level == "ok" ? Theme.accent-green
-                                    : row.level == "warn" ? Theme.accent-amber
-                                    : row.level == "ui" ? Theme.accent-sky
-                                    : Theme.text-secondary;
-                                font-size: Theme.font-xs;
-                                font-family: "Consolas";
-                                wrap: word-wrap;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
+                    logs-list := ListView {
+                        width: 100%;
+                        height: 100%;
 
-                            ActionButton {
-                                text: "Copy";
-                                variant: "ghost";
-                                compact: true;
-                                height: 24px;
-                                clicked => { AppLogic.copy-log-line(row.text); }
+                        for row[idx] in AppState.all-logs : Rectangle {
+                            width: logs-list.visible-width;
+                            background: Math.mod(idx, 2) == 1 ? Theme.bg-row-alt : transparent;
+
+                            HorizontalLayout {
+                                accessible-role: list-item;
+                                accessible-item-index: idx;
+                                accessible-label: row.text;
+
+                                padding-left: Theme.space-md;
+                                padding-right: Theme.space-sm;
+                                padding-top: idx == 0 ? Theme.space-sm : Theme.space-xs;
+                                padding-bottom: idx == AppState.all-logs.length - 1 ? Theme.space-md : Theme.space-xs;
+                                spacing: Theme.space-sm;
+                                alignment: space-between;
+
+                                Text {
+                                    text: row.text;
+                                    color: row.level == "error" ? Theme.accent-red
+                                        : row.level == "ok" ? Theme.accent-green
+                                        : row.level == "warn" ? Theme.accent-amber
+                                        : row.level == "ui" ? Theme.accent-sky
+                                        : Theme.text-secondary;
+                                    font-size: Theme.font-xs;
+                                    font-family: Theme.font-mono;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+
+                                ActionButton {
+                                    text: "Copy";
+                                    accessible-name: "Copy log line \{idx + 1}";
+                                    variant: "ghost";
+                                    compact: true;
+                                    min-height: 24px;
+                                    clicked => { AppLogic.copy-log-line(row.text); }
+                                }
                             }
                         }
                     }

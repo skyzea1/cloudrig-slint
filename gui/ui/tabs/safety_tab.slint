@@ -1,9 +1,10 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, TargetBadge, ActionButton, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, SaveStateBadge, TargetBadge, ActionButton, LiveStatusText, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
+    in property <bool> compact: false;
     spacing: Theme.space-md;
     alignment: start;
 
@@ -21,11 +22,10 @@ export component SafetyTab inherits VerticalLayout {
             }
 
             HorizontalLayout {
-                spacing: 6px;
-                if AppState.safety-dirty : StatusPill {
-                    text: "● Unsaved";
-                    accent: Theme.accent-amber;
-                    bg: Theme.accent-amber-soft;
+                spacing: Theme.space-sm;
+                SaveStateBadge {
+                    dirty: AppState.safety-dirty;
+                    saved: AppState.watchdog-sync-state == "" && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all");
                 }
                 if !AppState.safety-dirty && AppState.watchdog-sync-state == "syncing" : StatusPill {
                     text: "Syncing...";
@@ -33,35 +33,30 @@ export component SafetyTab inherits VerticalLayout {
                     bg: Theme.accent-sky-soft;
                 }
                 if !AppState.safety-dirty && AppState.watchdog-sync-state == "failed" : StatusPill {
-                    text: "⚠ Sync Failed";
+                    text: "Sync Failed";
                     accent: Theme.accent-amber;
                     bg: Theme.accent-amber-soft;
                 }
                 if !AppState.safety-dirty && AppState.watchdog-sync-state == "synced" : StatusPill {
-                    text: "✓ Saved & Synced";
+                    text: "Saved & Synced";
                     accent: Theme.accent-green;
                     bg: Theme.accent-green-soft;
                 }
                 if !AppState.safety-dirty && AppState.watchdog-sync-state == "pending-start" && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all") : StatusPill {
-                    text: "✓ Saved · Next Start";
+                    text: "Saved · Next Start";
                     accent: Theme.accent-sky;
                     bg: Theme.accent-sky-soft;
-                }
-                if !AppState.safety-dirty && AppState.watchdog-sync-state == "" && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all") : StatusPill {
-                    text: "✓ Saved";
-                    accent: Theme.accent-green;
-                    bg: Theme.accent-green-soft;
                 }
             }
         }
 
         // Layer 1
         VerticalLayout {
-            spacing: 4px;
+            spacing: Theme.space-xs;
             alignment: start;
 
             CheckBox {
-                height: 28px;
+                min-height: 28px;
                 text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
                 enabled: !AppState.saving-config && AppState.backend-ok;
                 checked <=> AppState.auto-stop-on-exit;
@@ -79,7 +74,7 @@ export component SafetyTab inherits VerticalLayout {
 
         // Layer 2
         VerticalLayout {
-            spacing: 8px;
+            spacing: Theme.space-sm;
             alignment: start;
 
             Text {
@@ -94,8 +89,8 @@ export component SafetyTab inherits VerticalLayout {
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
             }
-            HorizontalLayout {
-                spacing: Theme.space-md;
+            VerticalLayout {
+                spacing: 0px;
                 alignment: start;
 
                 LabeledLineEdit {
@@ -106,6 +101,7 @@ export component SafetyTab inherits VerticalLayout {
                     label-font-weight: 400;
                     row-spacing: Theme.space-sm;
                     input-width: 84px;
+                    error-text: AppState.safety-idle-error;
                     text <=> AppState.game-idle-min;
                     edited => {
                         AppState.safety-dirty = true;
@@ -121,6 +117,7 @@ export component SafetyTab inherits VerticalLayout {
                     label-font-weight: 400;
                     row-spacing: Theme.space-sm;
                     input-width: 84px;
+                    error-text: AppState.safety-max-session-error;
                     text <=> AppState.game-max-session-hours;
                     edited => {
                         AppState.safety-dirty = true;
@@ -128,19 +125,6 @@ export component SafetyTab inherits VerticalLayout {
                     }
                 }
             }
-            if AppState.safety-idle-error != "" : Text {
-                text: AppState.safety-idle-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-            if AppState.safety-max-session-error != "" : Text {
-                text: AppState.safety-max-session-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-
             // Inline Layer 2 VM Watchdog Sync Status Strip
             Rectangle {
                 background: AppState.watchdog-sync-state == "synced" ? Theme.accent-green-soft
@@ -156,15 +140,15 @@ export component SafetyTab inherits VerticalLayout {
                 vertical-stretch: 0;
 
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    padding-top: 8px;
-                    padding-bottom: 8px;
+                    padding-left: Theme.space-md;
+                    padding-right: Theme.space-md;
+                    padding-top: Theme.space-sm;
+                    padding-bottom: Theme.space-sm;
                     spacing: Theme.space-md;
                     alignment: space-between;
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         alignment: center;
 
@@ -199,7 +183,7 @@ export component SafetyTab inherits VerticalLayout {
                             text: AppState.watchdog-syncing ? "Syncing..."
                                 : (AppState.watchdog-sync-state == "failed" ? "Retry Sync" : "Sync Now");
                             compact: true;
-                            height: 28px;
+                            min-height: 28px;
                             enabled: !AppState.watchdog-syncing && !AppState.vm-action-busy && AppState.backend-ok && !AppState.safety-has-errors;
                             clicked => { AppLogic.sync-watchdog-limits(); }
                         }
@@ -212,7 +196,7 @@ export component SafetyTab inherits VerticalLayout {
 
         // Layer 3 (GCP & AWS Cloud-Side Daily Forced Stop)
         VerticalLayout {
-            spacing: 10px;
+            spacing: Theme.space-sm;
             alignment: start;
 
             HorizontalLayout {
@@ -242,7 +226,7 @@ export component SafetyTab inherits VerticalLayout {
             }
 
             if !AppState.use-custom-cron : VerticalLayout {
-                spacing: 8px;
+                spacing: Theme.space-sm;
 
                 HorizontalLayout {
                     spacing: Theme.space-md;
@@ -299,7 +283,7 @@ export component SafetyTab inherits VerticalLayout {
                         alignment: end;
                         ActionButton {
                             text: "Arm Daily Stop";
-                            height: 34px;
+                            min-height: 34px;
                             compact: true;
                             enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok && !AppState.safety-has-errors;
                             loading: AppState.vm-action-busy && AppState.active-action-kind == "arm-daily-stop";
@@ -314,16 +298,17 @@ export component SafetyTab inherits VerticalLayout {
                     alignment: start;
 
                     if AppState.provider-index == 0 : LabeledLineEdit {
+                        stacked: true;
                         label: "Custom IANA Timezone:";
                         accessible-name-override: "Custom IANA Timezone";
                         hint: "IANA timezone identifier such as Europe/Paris or Asia/Kuala_Lumpur.";
-                        show-hint: false;
+                        show-hint: true;
                         label-font-size: Theme.font-xs;
-                        label-font-weight: 400;
-                        row-spacing: Theme.space-sm;
-                        input-width: 220px;
+                        label-font-weight: 600;
+                        input-width: 240px;
                         input-height: 32px;
                         placeholder-text: "e.g. Europe/Paris";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.gcp-timezone;
                         edited => {
                             AppState.safety-dirty = true;
@@ -331,16 +316,17 @@ export component SafetyTab inherits VerticalLayout {
                         }
                     }
                     if AppState.provider-index == 1 : LabeledLineEdit {
+                        stacked: true;
                         label: "Custom IANA Timezone:";
                         accessible-name-override: "Custom IANA Timezone";
                         hint: "IANA timezone identifier such as Europe/Paris or Asia/Kuala_Lumpur.";
-                        show-hint: false;
+                        show-hint: true;
                         label-font-size: Theme.font-xs;
-                        label-font-weight: 400;
-                        row-spacing: Theme.space-sm;
-                        input-width: 220px;
+                        label-font-weight: 600;
+                        input-width: 240px;
                         input-height: 32px;
                         placeholder-text: "e.g. Europe/Paris";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.aws-timezone;
                         edited => {
                             AppState.safety-dirty = true;
@@ -351,7 +337,7 @@ export component SafetyTab inherits VerticalLayout {
             }
 
             if AppState.use-custom-cron : VerticalLayout {
-                spacing: 6px;
+                spacing: Theme.space-sm;
 
                 HorizontalLayout {
                     spacing: Theme.space-md;
@@ -365,6 +351,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "5-field cron schedule (minute hour day month weekday), e.g. 0 4 * * * for 4:00 AM daily.";
                         show-hint: false;
                         placeholder-text: "0 4 * * *";
+                        error-text: AppState.safety-cron-error;
                         text <=> AppState.gcp-daily-stop-cron;
                         edited => {
                             AppState.safety-dirty = true;
@@ -379,6 +366,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "5-field cron schedule (minute hour day month weekday), e.g. 0 4 * * * for 4:00 AM daily.";
                         show-hint: false;
                         placeholder-text: "0 4 * * *";
+                        error-text: AppState.safety-cron-error;
                         text <=> AppState.aws-daily-stop-cron;
                         edited => {
                             AppState.safety-dirty = true;
@@ -393,6 +381,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "IANA timezone identifier used for the daily stop cron schedule.";
                         show-hint: false;
                         placeholder-text: "Asia/Kuala_Lumpur";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.gcp-timezone;
                         edited => {
                             AppState.safety-dirty = true;
@@ -406,6 +395,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "IANA timezone identifier used for the daily stop cron schedule.";
                         show-hint: false;
                         placeholder-text: "Asia/Kuala_Lumpur";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.aws-timezone;
                         edited => {
                             AppState.safety-dirty = true;
@@ -417,7 +407,7 @@ export component SafetyTab inherits VerticalLayout {
                         alignment: end;
                         ActionButton {
                             text: "Arm Daily Stop";
-                            height: 34px;
+                            min-height: 34px;
                             compact: true;
                             enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok && !AppState.safety-has-errors;
                             loading: AppState.vm-action-busy && AppState.active-action-kind == "arm-daily-stop";
@@ -442,41 +432,53 @@ export component SafetyTab inherits VerticalLayout {
                 border-width: 1px;
                 border-radius: Theme.radius-sm;
                 vertical-stretch: 0;
+                accessible-role: region;
+                accessible-label: "Schedule preview";
 
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    padding-top: 8px;
-                    padding-bottom: 8px;
+                    padding-left: Theme.space-md;
+                    padding-right: Theme.space-md;
+                    padding-top: Theme.space-sm;
+                    padding-bottom: Theme.space-sm;
 
-                    Text {
+                    LiveStatusText {
                         text: AppState.schedule-preview;
-                        color: Theme.accent-sky;
+                        text-color: Theme.accent-sky;
                         font-size: Theme.font-xs;
                         font-weight: 600;
-                        wrap: word-wrap;
                         horizontal-stretch: 1;
+                        live-region: AccessibleLiveness.polite;
                     }
                 }
             }
 
-            CheckBox {
-                height: 26px;
-                text: "Use custom cron schedule (advanced)";
-                checked <=> AppState.use-custom-cron;
-                toggled => { AppLogic.toggle-custom-cron(self.checked); }
-            }
-            if AppState.safety-cron-error != "" : Text {
-                text: AppState.safety-cron-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-            if AppState.safety-timezone-error != "" : Text {
-                text: AppState.safety-timezone-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
+            VerticalLayout {
+                spacing: 0px;
+                alignment: start;
+
+                CheckBox {
+                    min-height: 26px;
+                    text: "Use custom cron schedule (advanced)";
+                    checked <=> AppState.use-custom-cron;
+                    toggled => { AppLogic.toggle-custom-cron(self.checked); }
+                }
+
+                LiveStatusText {
+                    text: AppState.safety-cron-error;
+                    text-color: Theme.accent-red;
+                    font-size: Theme.font-xs;
+                    live-region: AccessibleLiveness.assertive;
+                    collapse-when-empty: true;
+                    top-gap: 10px;
+                }
+                LiveStatusText {
+                    text: AppState.safety-timezone-error;
+                    text-color: Theme.accent-red;
+                    font-size: Theme.font-xs;
+                    live-region: AccessibleLiveness.assertive;
+                    collapse-when-empty: true;
+                    top-gap: 10px;
+                }
             }
         }
 
@@ -484,7 +486,7 @@ export component SafetyTab inherits VerticalLayout {
 
         // Budget Guard (Client-Side Spending Caps)
         VerticalLayout {
-            spacing: 8px;
+            spacing: Theme.space-sm;
             alignment: start;
 
             Text {
@@ -599,6 +601,7 @@ export component SafetyTab inherits VerticalLayout {
                     text: AppState.quota-all-ok ? "ALL OK" : "ACTION NEEDED";
                     accent: AppState.quota-all-ok ? Theme.accent-green : Theme.accent-red;
                     bg: AppState.quota-all-ok ? Theme.accent-green-soft : Theme.accent-red-soft;
+                    live-region: AccessibleLiveness.polite;
                 }
             }
 
@@ -631,17 +634,18 @@ export component SafetyTab inherits VerticalLayout {
         if AppState.has-quota-report : VerticalLayout {
             spacing: Theme.space-sm;
 
-            for w in AppState.quota-warnings : Text {
+            for w in AppState.quota-warnings : LiveStatusText {
                 text: "Warning: \{w}";
-                color: Theme.accent-amber;
+                text-color: Theme.accent-amber;
                 font-size: Theme.font-sm;
-                wrap: word-wrap;
+                live-region: AccessibleLiveness.polite;
             }
 
-            if AppState.quota-rows.length == 0 : Text {
+            if AppState.quota-rows.length == 0 : LiveStatusText {
                 text: "No quota metrics returned.";
-                color: Theme.text-muted;
+                text-color: Theme.text-muted;
                 font-size: Theme.font-sm;
+                live-region: AccessibleLiveness.polite;
             }
 
             if AppState.quota-rows.length > 0 : DataTable {
@@ -649,9 +653,9 @@ export component SafetyTab inherits VerticalLayout {
                 description: "Columns: Quota / Metric, Scope / Code, Limit, Usage, Status, Note";
                 row-count: AppState.quota-rows.length;
 
-                HorizontalLayout {
-                    padding: 6px;
-                    spacing: 8px;
+                if !root.compact : HorizontalLayout {
+                    padding: Theme.space-sm;
+                    spacing: Theme.space-sm;
                     Text { text: "Quota / Metric"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 2; accessible-role: none; }
                     Text { text: "Scope / Code"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; accessible-role: none; }
                     Text { text: "Limit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 60px; accessible-role: none; }
@@ -662,25 +666,71 @@ export component SafetyTab inherits VerticalLayout {
 
                 for q[idx] in AppState.quota-rows : DataTableRow {
                     row-index: idx;
-                    row-padding: 6px;
+                    row-padding: Theme.space-sm;
                     row-label: "Quota / Metric: \{q.label}, Scope / Code: \{q.scope}";
                     row-description: q.note != ""
                         ? "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}, Note: \{q.note}"
                         : "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}";
 
-                    Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; overflow: elide; }
-                    Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 120px; vertical-alignment: center; overflow: elide; }
-                    Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 60px; vertical-alignment: center; }
-                    Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 90px; vertical-alignment: center; overflow: elide; }
-                    Text {
-                        text: q.ok ? "OK" : "NEED QUOTA";
-                        color: q.ok ? Theme.accent-green : Theme.accent-red;
-                        font-size: Theme.font-xs;
-                        font-weight: 700;
-                        width: 90px;
-                        vertical-alignment: center;
+                    if !root.compact : HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        horizontal-stretch: 1;
+
+                        Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; wrap: word-wrap; }
+                        Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 120px; vertical-alignment: center; wrap: word-wrap; }
+                        Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 60px; vertical-alignment: center; wrap: word-wrap; }
+                        Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 90px; vertical-alignment: center; wrap: word-wrap; }
+                        Text {
+                            text: q.ok ? "OK" : "NEED QUOTA";
+                            color: q.ok ? Theme.accent-green : Theme.accent-red;
+                            font-size: Theme.font-xs;
+                            font-weight: 700;
+                            width: 90px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; }
                     }
-                    Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+
+                    if root.compact : VerticalLayout {
+                        spacing: Theme.space-xs;
+                        horizontal-stretch: 1;
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: space-between;
+
+                            Text {
+                                text: q.label;
+                                color: Theme.text-primary;
+                                font-size: Theme.font-sm;
+                                font-weight: 700;
+                                horizontal-stretch: 1;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: q.ok ? "OK" : "NEED QUOTA";
+                                color: q.ok ? Theme.accent-green : Theme.accent-red;
+                                font-size: Theme.font-xs;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            text: "Scope: \{q.scope}  ·  Limit: \{q.limit-text}  ·  Usage: \{q.usage-text}";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+
+                        if q.note != "" : Text {
+                            text: q.note;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
                 }
             }
         }
@@ -704,9 +754,9 @@ export component SafetyTab inherits VerticalLayout {
                     text: AppState.cloud-sync-state == "syncing"
                         ? "Syncing..."
                         : AppState.cloud-sync-state == "error"
-                            ? "● Sync Failed"
+                            ? "Sync Failed"
                             : AppState.cloud-sync-state == "partial"
-                                ? "● Partial Sync"
+                                ? "Partial Sync"
                                 : "\{AppState.resource-inventory.length} Items";
                     accent: AppState.cloud-sync-state == "syncing"
                         ? Theme.accent-sky
@@ -748,7 +798,7 @@ export component SafetyTab inherits VerticalLayout {
             border-radius: Theme.radius-md;
 
             HorizontalLayout {
-                padding: 12px;
+                padding: Theme.space-md;
                 spacing: Theme.space-md;
                 alignment: space-between;
 
@@ -781,7 +831,7 @@ export component SafetyTab inherits VerticalLayout {
             border-radius: Theme.radius-md;
 
             HorizontalLayout {
-                padding: 10px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-md;
                 alignment: space-between;
 
@@ -789,7 +839,7 @@ export component SafetyTab inherits VerticalLayout {
                     text: AppState.cloud-sync-error != ""
                         ? "Partial sync: \{AppState.cloud-sync-error}"
                         : "Some \{AppState.provider-short} resource inventory queries failed. Showing available items.";
-                    color: #FDE68A;
+                    color: Theme.accent-amber;
                     font-size: Theme.font-sm;
                     wrap: word-wrap;
                     vertical-alignment: center;
@@ -821,7 +871,7 @@ export component SafetyTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             HorizontalLayout {
-                padding: 8px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-sm;
                 alignment: space-between;
 
@@ -836,14 +886,14 @@ export component SafetyTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: item.name;
                             color: Theme.text-primary;
                             font-size: Theme.font-sm;
                             font-weight: 600;
-                            overflow: elide;
+                            wrap: word-wrap;
                         }
                         Text {
                             text: item.detail;

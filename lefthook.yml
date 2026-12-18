@@ -54,6 +54,10 @@ pre-commit:
         fi
         shellcheck --severity=warning {staged_files}
 
+    slint-ui-guardrails:
+      glob: "{gui/ui/*.slint,gui/ui/**/*.slint}"
+      run: cargo test --manifest-path gui/Cargo.toml --test ui_guardrails
+
     secret-files:
       run: |
         blocked=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR | while IFS= read -r path; do

@@ -1,0 +1,19 @@
+{
+  "provider": "aws",
+  "exists": true,
+  "instance_id": "i-0abc1234567890def",
+  "spot_instance_request_id": "sir-0123abcd",
+  "volume_ids": [
+    "vol-0123456789abcdef0"
+  ],
+  "name": "cloudrig-aws-t4",
+  "region": "ap-southeast-1",
+  "machine_type": "g4dn.xlarge",
+  "spot": true,
+  "status": "RUNNING",
+  "external_ip": "198.51.100.24",
+  "tailscale_ip": "100.64.0.20",
+  "sunshine_ready": true,
+  "est_hourly_usd": 0.19,
+  "last_start_time": "2026-01-01T00:00:00Z"
+}

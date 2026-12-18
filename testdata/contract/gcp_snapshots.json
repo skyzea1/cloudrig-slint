@@ -1,0 +1,10 @@
+[
+  {
+    "name": "cloudrig-gcp-l4-games-20260101",
+    "status": "READY",
+    "disk_size_gb": "200",
+    "storage_mb": 48210,
+    "created_at": "2026-01-01T00:00:00Z",
+    "source_disk": "cloudrig-gcp-l4-games"
+  }
+]

@@ -2,6 +2,23 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v1.0.5](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.5) — 2026-12-18
+
+### Wave 4B: Design System, Accessibility, Responsive Shell, Contract Golden Tests & UI Guardrails (#153, #158, #166, #196, #200, #209, #211, #216, #227, #228, #232, #233, #235, #236, #238)
+
+- **Design System Tokens, Primitives & UI Guardrails (#209, #211, #216, #227):**
+  - Enforced 4px spacing/radius tokens, centralized theme colors/typography (`Theme.font-mono`, `Theme.overlay-scrim`, `Theme.text-on-danger`), `SegmentedBar`, `SaveStateBadge`, `DisclosureSection`, `Section`, `InsetPanel`, and `InlineStatus` primitives (#211, #216, #227).
+  - Added `docs/UI_STYLE_GUIDE.md`, `AGENTS.md` UI rules, `lefthook.yml`, `gui/src/design_system_tests.rs`, and `gui/tests/ui_guardrails.rs` baseline-ratchet lint suite (#209, #211).
+- **Responsive Shell, Scalable Typography & DPI-Safe Layouts (#232, #236):**
+  - Added a responsive shell (`compact-layout` below `840px`) with a collapsible keyboard-accessible sidebar drawer, top-bar text-scale cycler (`UI_TEXT_SCALE` 100%–200% in 25% steps), and full text wrapping across tabs (#236).
+  - Replaced fixed control heights and hardcoded `y` offsets with DPI-safe `min-height` layouts, aligned `DataTable` header/row column widths, and added 920×620 layout and DPI regression tests (#232).
+- **Accessibility, Validation, Modals & Inline Diagnostics (#153, #158, #166, #200, #228, #233, #235, #238):**
+  - Docked `AccessibleToast` in-flow with global Escape dismissal that preserves active control focus and respects modal precedence (#158).
+  - Added live-region `CalloutBanner` & `LiveStatusText`, persistent form labels & `RequiredFieldsLegend`, accessible `ActionButton` names, `NavItem` human-readable `accessible-badge` labels, `SegmentedBar` groupbox labels, and `LogsTab` keyboard scrolling + `list-item` semantics (#153, #166, #200, #228, #233).
+  - Added unified `ConfirmActionModal` with keyboard focus trapping and narrow-safe sizing, inline `LabeledLineEdit` validation errors across all tabs, `DepsError` inline `CalloutBanner` diagnostics on Setup, `AwsConfigureResult` feedback, and GCP service-account JSON validation (#235, #238).
+- **Structured CLI/GUI Contract Metadata & Golden Round-Trip Tests (#196):**
+  - Expanded `internal/contract` with full command/subcommand/flag/arg/event metadata and `error_schema`, added startup `--contract` `events_version=7` compatibility handshake in the GUI, and locked Go/Rust serialization with `testdata/contract/*` golden round-trip tests (#196).
+
 ## [v1.0.4](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.4) — 2026-12-18
 
 ### Wave 4A: GUI Lifecycle, Action-Scoped Probes, Unified Error Recovery, Session Runner & Spend Ledger (#138, #143, #147, #152, #155, #157, #159, #165, #173, #175, #177, #178, #179, #183, #184, #188, #190, #191, #202, #205, #221, #224, #229, #231)

@@ -90,6 +90,9 @@ export global AppState {
     in-out property <int> config-section: 0;      // 0=Cloud & Streaming, 1=Tools & Updates
     in-out property <int> provider-index: 0;      // 0=GCP, 1=AWS
     in-out property <int> currency-index: 0;      // 0=MYR (RM), 1=USD ($)
+    in-out property <float> text-scale: 1.0;      // 1.0..=2.0 in 0.25 steps
+    in-out property <int> text-scale-index: 0;    // 0=100%, 1=125%, 2=150%, 3=175%, 4=200%
+    in-out property <bool> sidebar-drawer-open: false;
 
     // Global busy & status banner
     in-out property <bool> backend-ok: true;
@@ -143,6 +146,9 @@ export global AppState {
 
     // Setup tab readiness state
     in-out property <string> saved-tailscale-auth-key: "";
+    in-out property <bool> deps-loading: true;
+    in-out property <string> deps-error: "";
+    in-out property <string> gcp-credentials-error: "";
     in-out property <bool> deps-all-ready: false;
     in-out property <string> deps-status-text: "Checking...";
     in-out property <bool> cloud-auth-ready: false;
@@ -159,9 +165,26 @@ export global AppState {
     in-out property <bool> preflight-running: false;
     in-out property <string> preflight-error: "";
 
-    // Confirm destroy modal
-    in-out property <bool> confirm-destroy-open: false;
-    in-out property <bool> destroy-include-resources: false;
+    // Reusable Confirm Action Modal state (Start & Play, Create/Start, Stop, Save Image, Delete, Snapshot)
+    in-out property <bool> confirm-action-open: false;
+    in-out property <string> confirm-action-title: "";
+    in-out property <string> confirm-action-target-header: "";
+    in-out property <string> confirm-action-target-name: "";
+    in-out property <string> confirm-action-target-source: "";
+    in-out property <bool> confirm-action-target-is-selected: false;
+    in-out property <string> confirm-action-target-location-label: "Zone:";
+    in-out property <string> confirm-action-target-location: "";
+    in-out property <string> confirm-action-target-rate-label: "Estimated Rate:";
+    in-out property <string> confirm-action-target-rate: "";
+    in-out property <string> confirm-action-target-instance-id: "";
+    in-out property <string> confirm-action-impact: "";
+    in-out property <string> confirm-action-impact-checked: "";
+    in-out property <string> confirm-action-confirm-label: "Confirm";
+    in-out property <string> confirm-action-confirm-label-checked: "";
+    in-out property <string> confirm-action-variant: "primary";
+    in-out property <bool> confirm-action-show-checkbox: false;
+    in-out property <string> confirm-action-checkbox-label: "";
+    in-out property <bool> confirm-action-checkbox-checked: false;
 
     // Storage action confirmation & resize modal
     in-out property <bool> storage-modal-open: false;
@@ -249,6 +272,7 @@ export global AppState {
 
     // Home — Own PC & Pairing / Bootstrap
     in-out property <string> own-host: "";
+    in-out property <string> own-host-error: "";
     in-out property <string> own-mac: "";
     in-out property <string> own-mac-error: "";
     in-out property <string> own-status: ""; // "" | "ONLINE" | "OFFLINE" | "WAKING" | "CHECKING"
@@ -258,6 +282,7 @@ export global AppState {
     in-out property <bool> own-checking: false;
     in-out property <string> own-pair-pin: "";
     in-out property <string> pair-pin: "";
+    in-out property <string> pair-pin-error: "";
     in-out property <string> pairing-status: "unknown"; // "paired" | "unpaired" | "unknown"
     in-out property <int> pairing-client-count: 0;
     in-out property <string> pairing-recovery-text: "";
@@ -304,6 +329,7 @@ export global AppState {
     in-out property <[GpuPresetRow]> gpu-presets: [];
     in-out property <int> vm-os-mode-index: 0; // 0=Linux, 1=Windows 11 Pro (Automated Setup)
     in-out property <string> win-dd-image-url: "";
+    in-out property <string> win-dd-image-url-error: "";
     in-out property <string> win-password: "";
     in-out property <bool> show-win-password: false;
     in-out property <int> gcp-disk-type-index: 0; // 0=pd-balanced, 1=pd-ssd, 2=pd-standard
@@ -320,9 +346,13 @@ export global AppState {
     ];
     in-out property <bool> use-spot: true;
     in-out property <string> gcp-disk-gb: "60";
+    in-out property <string> gcp-disk-gb-error: "";
     in-out property <string> gcp-games-disk-gb: "100";
+    in-out property <string> gcp-games-disk-gb-error: "";
     in-out property <string> aws-disk-gb: "80";
+    in-out property <string> aws-disk-gb-error: "";
     in-out property <string> aws-games-disk-gb: "100";
+    in-out property <string> aws-games-disk-gb-error: "";
 
     // Safety tab
     in-out property <bool> auto-stop-on-exit: true;
@@ -347,6 +377,7 @@ export global AppState {
     in-out property <string> safety-cron-error: "";
     in-out property <string> safety-timezone-error: "";
     in-out property <bool> safety-has-errors: false;
+    in-out property <bool> has-form-errors: false;
     in-out property <string> watchdog-sync-state: ""; // "" | "syncing" | "synced" | "pending-start" | "failed"
     in-out property <string> watchdog-sync-message: "";
     in-out property <bool> watchdog-syncing: false;
@@ -411,18 +442,22 @@ export global AppState {
     in-out property <string> aws-windows-ami: "";
 
     in-out property <string> tailscale-auth-key: "";
+    in-out property <string> tailscale-auth-key-error: "";
     in-out property <bool> show-tailscale-key: false;
     in-out property <string> tailscale-hostname: "cloudrig-box";
     in-out property <string> sunshine-user: "cloudrig";
     in-out property <string> sunshine-pass: "";
     in-out property <bool> show-sunshine-pass: false;
     in-out property <string> game-res: "1920x1080";
+    in-out property <string> game-res-error: "";
     in-out property <int> game-res-index: 2; // 0=Auto, 1=720p, 2=1080p, 3=1440p, 4=4K, 5=2560x1080, 6=3440x1440, 7=Custom
     in-out property <string> game-fps: "60";
+    in-out property <string> game-fps-error: "";
     in-out property <int> game-fps-index: 2; // 0=Auto, 1=30, 2=60, 3=90, 4=120, 5=144, 6=Custom
     in-out property <string> detected-display-text: "Not detected (fallback 1920x1080 @ 60 Hz)";
     in-out property <string> effective-launch-target-text: "1920x1080 @ 60 FPS";
     in-out property <string> game-bitrate-kbps: "20000";
+    in-out property <string> game-bitrate-kbps-error: "";
     in-out property <int> game-bitrate-index: 3; // 0=5M..8=150M, 9=Custom
     in-out property <string> game-bitrate-mbps-label: "20.0 Mbps";
     in-out property <int> display-mode-index: 0; // 0=fullscreen, 1=borderless, 2=windowed
@@ -444,6 +479,7 @@ export global AppState {
 export global AppLogic {
     callback select-provider(int);
     callback select-currency(int);
+    callback set-text-scale(float);
     callback request-tab-switch(int);
     callback request-config-section(int);
     callback discard-unsaved-changes();
@@ -474,7 +510,10 @@ export global AppLogic {
     callback stop-box();
     callback create-box();
     callback start-box();
+    callback request-destroy-box();
     callback confirm-destroy-box(bool);
+    callback confirm-action-confirm();
+    callback confirm-action-cancel();
     callback confirm-budget-override();
     callback cancel-budget-override();
     callback stop-specific-vm(string, string, string);
@@ -488,6 +527,7 @@ export global AppLogic {
     callback open-moonlight();
     callback dismiss-pairing-recovery();
     callback pair-sunshine(string);
+    callback validate-pair-pin();
     callback check-bootstrap();
     callback bake-gcp-image();
     callback copy-vm-public-ip();
@@ -524,6 +564,7 @@ export global AppLogic {
     callback toggle-custom-cron(bool);
     callback update-schedule-preview();
     callback validate-safety-fields();
+    callback validate-form-fields();
     callback save-safety-settings();
     callback sync-watchdog-limits();
     callback arm-daily-stop();

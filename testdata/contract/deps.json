@@ -1,0 +1,15 @@
+[
+  {
+    "name": "moonlight",
+    "installed": true,
+    "path": "C:\\Program Files\\Moonlight Game Streaming\\Moonlight.exe",
+    "required_for": "Game streaming client"
+  },
+  {
+    "name": "aws",
+    "installed": false,
+    "broken": true,
+    "error": "aws CLI exited with status 1",
+    "required_for": "AWS EC2 Spot provider"
+  }
+]

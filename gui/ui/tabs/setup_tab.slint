@@ -1,8 +1,9 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, CalloutBanner, LiveStatusText, LabeledLineEdit } from "../components.slint";
 
 export component SetupTab inherits VerticalLayout {
+    in property <bool> compact: false;
     spacing: Theme.space-md;
     alignment: start;
 
@@ -18,7 +19,7 @@ export component SetupTab inherits VerticalLayout {
             spacing: Theme.space-md;
 
             VerticalLayout {
-                spacing: 4px;
+                spacing: Theme.space-xs;
                 horizontal-stretch: 1;
 
                 HorizontalLayout {
@@ -32,7 +33,7 @@ export component SetupTab inherits VerticalLayout {
 
                     StatusPill {
                         text: AppState.setup-remaining-count == 0
-                            ? "✓ All Ready"
+                            ? "All Ready"
                             : (AppState.setup-remaining-count == 1
                                 ? "1 Step Remaining"
                                 : "\{AppState.setup-remaining-count} Steps Remaining");
@@ -62,7 +63,7 @@ export component SetupTab inherits VerticalLayout {
                     ProgressBar {
                         width: 140px;
                         height: 8px;
-                        border-radius: 4px;
+                        border-radius: Theme.radius-xs;
                         border-color: Theme.border-subtle;
                         border-width: 1px;
                         progress: root.completed-steps / 3.0;
@@ -101,8 +102,12 @@ export component SetupTab inherits VerticalLayout {
                 }
                 StatusPill {
                     text: AppState.deps-status-text;
-                    accent: AppState.deps-all-ready ? Theme.accent-green : Theme.accent-amber;
-                    bg: AppState.deps-all-ready ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                    accent: AppState.deps-error != "" ? Theme.accent-red
+                        : AppState.deps-all-ready ? Theme.accent-green
+                        : Theme.accent-amber;
+                    bg: AppState.deps-error != "" ? Theme.accent-red-soft
+                        : AppState.deps-all-ready ? Theme.accent-green-soft
+                        : Theme.accent-amber-soft;
                 }
             }
 
@@ -122,22 +127,26 @@ export component SetupTab inherits VerticalLayout {
         }
 
         if AppState.dep-installing : VerticalLayout {
-            spacing: 6px;
+            spacing: Theme.space-sm;
+            accessible-role: region;
+            accessible-label: "Dependency installation status";
 
             HorizontalLayout {
                 alignment: space-between;
-                spacing: 8px;
-                Text {
+                spacing: Theme.space-sm;
+                LiveStatusText {
                     text: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
-                    color: Theme.accent-sky;
+                    text-color: Theme.accent-sky;
                     font-size: Theme.font-xs;
                     font-weight: 600;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
+                    wrap: no-wrap;
                     overflow: elide;
+                    live-region: AccessibleLiveness.polite;
                 }
                 HorizontalLayout {
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: end;
                     Text {
                         text: "\{AppState.dep-install-percent}%";
@@ -157,7 +166,7 @@ export component SetupTab inherits VerticalLayout {
 
             ProgressBar {
                 height: 8px;
-                border-radius: 4px;
+                border-radius: Theme.radius-xs;
                 border-color: Theme.border-subtle;
                 border-width: 1px;
                 progress: AppState.dep-install-progress;
@@ -172,16 +181,34 @@ export component SetupTab inherits VerticalLayout {
             row-count: AppState.dep-rows.length;
 
             HorizontalLayout {
-                padding: 6px;
-                spacing: 8px;
+                padding: Theme.space-sm;
+                spacing: Theme.space-sm;
                 Text { text: "Tool"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
                 Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
                 Text { text: "Location / Notes"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
                 Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
             }
 
-            if AppState.dep-rows.length == 0 : Text {
+            if AppState.deps-error != "" : CalloutBanner {
+                message: "Dependency check failed: \{AppState.deps-error}";
+                accent: Theme.accent-red;
+                bg: Theme.accent-red-soft;
+                show-alert-icon: true;
+                live-region: AccessibleLiveness.assertive;
+                accessible-prefix: "Error";
+                action-label: "Recheck";
+                actions-enabled: AppState.backend-ok && !AppState.dep-installing;
+                action-clicked => { AppLogic.recheck-deps(); }
+            }
+
+            if AppState.deps-loading && AppState.dep-rows.length == 0 && AppState.deps-error == "" : Text {
                 text: "Checking installed local tools...";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+            }
+
+            if !AppState.deps-loading && AppState.dep-rows.length == 0 && AppState.deps-error == "" : Text {
+                text: "No local tools reported. Click Recheck to probe again.";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
             }
@@ -207,7 +234,7 @@ export component SetupTab inherits VerticalLayout {
                     font-size: Theme.font-xs;
                     horizontal-stretch: 1;
                     vertical-alignment: center;
-                    overflow: elide;
+                    wrap: word-wrap;
                 }
                 HorizontalLayout {
                     width: 130px;
@@ -216,6 +243,9 @@ export component SetupTab inherits VerticalLayout {
                         text: (AppState.dep-installing && AppState.dep-installing-name == d.name)
                             ? "Installing... \{AppState.dep-install-percent}%"
                             : (d.broken ? "Reinstall" : "Install (winget)");
+                        accessible-name: (AppState.dep-installing && AppState.dep-installing-name == d.name)
+                            ? "Installing... \{AppState.dep-install-percent}% (\{d.name})"
+                            : (d.broken ? "Reinstall \{d.name}" : "Install (winget) \{d.name}");
                         variant: d.broken ? "primary" : "secondary";
                         compact: true;
                         enabled: !AppState.dep-installing;
@@ -240,9 +270,9 @@ export component SetupTab inherits VerticalLayout {
             }
 
             HorizontalLayout {
-                spacing: 6px;
+                spacing: Theme.space-sm;
                 if AppState.provider-index == 0 && AppState.gcp-dirty : StatusPill {
-                    text: "● Unsaved";
+                    text: "Unsaved";
                     accent: Theme.accent-amber;
                     bg: Theme.accent-amber-soft;
                 }
@@ -250,8 +280,8 @@ export component SetupTab inherits VerticalLayout {
                     text: !AppState.cloud-auth-ready
                         ? "Needs Setup"
                         : (AppState.cloud-auth-source != ""
-                            ? "✓ Configured · \{AppState.cloud-auth-source}"
-                            : "✓ Configured");
+                            ? "Configured · \{AppState.cloud-auth-source}"
+                            : "Configured");
                     accent: AppState.cloud-auth-ready ? Theme.accent-green : Theme.accent-amber;
                     bg: AppState.cloud-auth-ready ? Theme.accent-green-soft : Theme.accent-amber-soft;
                 }
@@ -286,12 +316,18 @@ export component SetupTab inherits VerticalLayout {
                 }
                 if AppState.gcp-credentials-file != "" : Text {
                     text: AppState.gcp-credentials-file;
-                    color: Theme.text-muted;
+                    color: AppState.gcp-credentials-error != "" ? Theme.accent-red : Theme.text-muted;
                     font-size: Theme.font-xs;
                     vertical-alignment: center;
-                    overflow: elide;
+                    wrap: word-wrap;
                     horizontal-stretch: 1;
                 }
+            }
+            if AppState.gcp-credentials-error != "" : Text {
+                text: AppState.gcp-credentials-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
             }
             if AppState.cred-test-message != "" : Text {
                 text: AppState.cred-test-message;
@@ -352,7 +388,7 @@ export component SetupTab inherits VerticalLayout {
 
             StatusPill {
                 text: AppState.tailscale-auth-key != AppState.saved-tailscale-auth-key ? "Unsaved"
-                    : AppState.saved-tailscale-auth-key != "" ? "✓ Saved"
+                    : AppState.saved-tailscale-auth-key != "" ? "Saved"
                     : "Missing";
                 accent: (AppState.tailscale-auth-key == AppState.saved-tailscale-auth-key && AppState.saved-tailscale-auth-key != "")
                     ? Theme.accent-green
@@ -364,17 +400,24 @@ export component SetupTab inherits VerticalLayout {
         }
 
         LabeledLineEdit {
+            stacked: true;
             label: "Tailscale Auth Key";
-            hide-visual-label: true;
             hint: "Reusable Tailscale auth key from your Tailscale admin console.";
-            show-hint: false;
+            show-hint: true;
+            label-color: Theme.text-primary;
+            label-font-size: Theme.font-sm;
             placeholder-text: "tskey-auth-...";
             input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
+            error-text: AppState.tailscale-auth-key-error;
             text <=> AppState.tailscale-auth-key;
-            edited => { AppState.streaming-dirty = true; }
+            edited => {
+                AppState.streaming-dirty = true;
+                AppLogic.validate-form-fields();
+            }
 
             ActionButton {
                 text: AppState.show-tailscale-key ? "Hide" : "Show";
+                accessible-name: AppState.show-tailscale-key ? "Hide Tailscale Auth Key" : "Show Tailscale Auth Key";
                 compact: true;
                 clicked => { AppState.show-tailscale-key = !AppState.show-tailscale-key; }
             }
@@ -391,7 +434,7 @@ export component SetupTab inherits VerticalLayout {
             ActionButton {
                 text: "Save & Sync Cloud";
                 variant: "success";
-                enabled: !AppState.saving-config && !AppState.cloud-sync-busy;
+                enabled: !AppState.saving-config && !AppState.cloud-sync-busy && !AppState.has-form-errors;
                 loading: AppState.saving-config || AppState.cloud-sync-busy;
                 loading-text: AppState.saving-config ? "Saving..." : "Syncing...";
                 clicked => { AppLogic.save-and-sync-cloud(); }

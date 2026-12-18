@@ -1,6 +1,6 @@
 use crate::state::{
-    BackendEvent, BackendSource, ClipboardCopyKind, ErrorRecovery, NdjsonEvent, PreflightReport,
-    Provider, SessionPhase, StructuredError,
+    BackendEvent, BackendSource, ClipboardCopyKind, ContractPayload, ErrorRecovery, NdjsonEvent,
+    PreflightReport, Provider, SessionPhase, StructuredError, EXPECTED_EVENTS_VERSION,
 };
 #[cfg(any(all(windows, has_bundled_backend), test))]
 use sha2::{Digest, Sha256};
@@ -441,6 +441,7 @@ fn resolve_backend_path() -> BackendResolution {
     }
 }
 
+#[cfg(test)]
 fn probe_backend(bin: &Path) -> bool {
     hidden_command(bin)
         .arg("--version")
@@ -487,17 +488,81 @@ pub fn find_backend() -> PathBuf {
     resolve_backend_path().path
 }
 
+/// Bounded timeout for the startup `--contract` handshake.
+const CONTRACT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn is_missing_binary_spawn_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("no such file")
+        || lower.contains("os error 2")
+        || lower.contains("os error 3")
+        || lower.contains("cannot find the file")
+        || lower.contains("cannot find the path")
+}
+
+pub fn check_backend_contract(bin: &Path) -> Result<ContractPayload, String> {
+    let mut cmd = hidden_command(bin);
+    cmd.arg("--contract");
+    let out = match run_command_with_timeout(cmd, CONTRACT_HANDSHAKE_TIMEOUT) {
+        Ok(out) => out,
+        Err(err) => {
+            if is_missing_binary_spawn_error(&err) {
+                return Err(
+                    "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".to_string(),
+                );
+            }
+            return Err(format!(
+                "Failed to run backend contract handshake ({}): {err}",
+                bin.display()
+            ));
+        }
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let clean = extract_clean_stderr(&stderr);
+        let detail = if clean.is_empty() {
+            format!("exit status {}", out.status)
+        } else {
+            clean
+        };
+        return Err(format!(
+            "Incompatible cloudrig CLI binary ({}): `--contract` failed ({detail}). Rebuild or reinstall matching CLI and GUI binaries.",
+            bin.display()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let contract: ContractPayload = serde_json::from_str(stdout.trim()).map_err(|e| {
+        format!(
+            "Incompatible cloudrig CLI binary ({}): invalid `--contract` JSON (expected events_version={EXPECTED_EVENTS_VERSION}): {e}",
+            bin.display()
+        )
+    })?;
+    if contract.events_version != EXPECTED_EVENTS_VERSION {
+        return Err(format!(
+            "Incompatible cloudrig CLI binary ({}): events_version={} does not match GUI expected events_version={EXPECTED_EVENTS_VERSION}. Rebuild or reinstall matching CLI and GUI binaries.",
+            bin.display(),
+            contract.events_version
+        ));
+    }
+    Ok(contract)
+}
+
 pub fn check_backend_async(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         #[cfg(test)]
         if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
             let bin_path = override_path.display().to_string();
-            let available = probe_backend(&override_path);
+            let (available, error) = match check_backend_contract(&override_path) {
+                Ok(_) => (true, None),
+                Err(err) => (false, Some(err)),
+            };
             let _ = tx.send(BackendEvent::BackendChecked {
                 available,
                 bin_path,
                 source: BackendSource::EnvOverride,
                 extract_error: None,
+                error,
             });
             return;
         }
@@ -522,11 +587,15 @@ pub fn check_backend_async(tx: Sender<BackendEvent>) {
                 bin_path,
                 source,
                 extract_error: Some(err.to_string()),
+                error: None,
             });
             return;
         }
 
-        let available = probe_backend(&path);
+        let (available, error) = match check_backend_contract(&path) {
+            Ok(_) => (true, None),
+            Err(err) => (false, Some(err)),
+        };
         if available {
             cache_verified_backend(path, source);
         } else {
@@ -537,6 +606,7 @@ pub fn check_backend_async(tx: Sender<BackendEvent>) {
             bin_path,
             source,
             extract_error: None,
+            error,
         });
     });
 }
@@ -1821,46 +1891,46 @@ fn build_aws_configure_command(cmd_path: &Path, aws_bin: &Path) -> Command {
     cmd
 }
 
+#[cfg(windows)]
+fn spawn_aws_configure_cmd() -> Result<(), String> {
+    let aws_bin = resolve_aws_cli_bin_from(
+        std::env::var_os("ProgramFiles"),
+        std::env::var_os("ProgramFiles(x86)"),
+    );
+    let cmd_path = crate::sysbin::resolve_system_binary("cmd.exe")
+        .map_err(|e| format!("Could not resolve cmd.exe for `aws configure`: {e}"))?;
+    let mut cmd = build_aws_configure_command(&cmd_path, &aws_bin);
+    cmd.spawn().map(|_| ()).map_err(|e| {
+        format!(
+            "Failed to launch terminal for `aws configure` ({}): {e}",
+            aws_bin.display()
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn spawn_aws_configure_cmd() -> Result<(), String> {
+    Err("Launching `aws configure` terminal is only supported on Windows.".to_string())
+}
+
+fn dispatch_aws_configure_result(tx: &Sender<BackendEvent>, result: Result<(), String>) {
+    match result {
+        Ok(()) => {
+            let _ = tx.send(BackendEvent::AwsConfigureResult {
+                ok: true,
+                message: "Opened terminal for `aws configure`. Click Sync Cloud after finishing."
+                    .to_string(),
+            });
+        }
+        Err(message) => {
+            let _ = tx.send(BackendEvent::AwsConfigureResult { ok: false, message });
+        }
+    }
+}
+
 pub fn run_aws_configure(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
-        #[cfg(windows)]
-        {
-            let aws_bin = resolve_aws_cli_bin_from(
-                std::env::var_os("ProgramFiles"),
-                std::env::var_os("ProgramFiles(x86)"),
-            );
-            let cmd_path = match crate::sysbin::resolve_system_binary("cmd.exe") {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[ERROR] Could not open terminal for `aws configure`: {e}"
-                    )));
-                    return;
-                }
-            };
-            let mut cmd = build_aws_configure_command(&cmd_path, &aws_bin);
-            match cmd.spawn() {
-                Ok(_) => {
-                    let _ = tx.send(BackendEvent::LogLine(
-                        "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
-                            .to_string(),
-                    ));
-                }
-                Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[ERROR] Failed to launch terminal for `aws configure` ({}): {e}",
-                        aws_bin.display()
-                    )));
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = tx.send(BackendEvent::LogLine(
-                "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
-                    .to_string(),
-            ));
-        }
+        dispatch_aws_configure_result(&tx, spawn_aws_configure_cmd());
     });
 }
 
@@ -3413,6 +3483,8 @@ enum JsonFetchErrorPolicy {
         generation: u64,
     },
     Latency,
+    Deps,
+    #[cfg(test)]
     Silent,
 }
 
@@ -3510,6 +3582,12 @@ impl JsonFetchErrorPolicy {
             Self::Latency => Some(BackendEvent::LatencyError(
                 failure.into_structured("Could not parse latency JSON"),
             )),
+            Self::Deps => Some(BackendEvent::DepsError(
+                failure
+                    .into_structured("Could not parse dependency check JSON")
+                    .message,
+            )),
+            #[cfg(test)]
             Self::Silent => None,
         }
     }
@@ -3743,7 +3821,7 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
         None,
         ["deps", "--json"],
         BackendEvent::DepsLoaded,
-        JsonFetchErrorPolicy::Silent,
+        JsonFetchErrorPolicy::Deps,
     );
 }
 
@@ -6058,6 +6136,118 @@ for ($i = 0; $i -lt 2048; $i++) {
             }
             other => panic!("expected SettingsSaved for job 3, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn is_missing_binary_spawn_error_matches_unix_and_windows_not_found_errors() {
+        assert!(is_missing_binary_spawn_error(
+            "spawn backend: No such file or directory (os error 2)"
+        ));
+        assert!(is_missing_binary_spawn_error(
+            "spawn backend: The system cannot find the file specified. (os error 2)"
+        ));
+        assert!(is_missing_binary_spawn_error(
+            "spawn backend: The system cannot find the path specified. (os error 3)"
+        ));
+        assert!(!is_missing_binary_spawn_error(
+            "spawn backend: Permission denied (os error 13)"
+        ));
+        assert!(!is_missing_binary_spawn_error(
+            "command timed out after 10s"
+        ));
+    }
+
+    #[test]
+    fn check_backend_contract_reports_missing_binary() {
+        // Missing parent directory triggers ERROR_PATH_NOT_FOUND (os error 3) on Windows
+        // and ENOENT (os error 2) on Unix.
+        let missing_dir = PathBuf::from("/nonexistent/cloudrig-missing-binary-for-test");
+        let err = check_backend_contract(&missing_dir).expect_err("missing binary must fail");
+        assert!(
+            err.contains("not found"),
+            "expected not found error for missing dir, got: {err}"
+        );
+
+        // Missing file in an existing directory triggers ERROR_FILE_NOT_FOUND (os error 2) on Windows.
+        let missing_file = std::env::temp_dir().join("cloudrig-missing-binary-for-test.exe");
+        let err = check_backend_contract(&missing_file).expect_err("missing binary must fail");
+        assert!(
+            err.contains("not found"),
+            "expected not found error for missing file, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_temp_contract_script(name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "cloudrig-contract-test-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("cloudrig");
+        std::fs::write(&script, body).expect("write mock cloudrig script");
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_backend_contract_accepts_matching_events_version() {
+        let script = write_temp_contract_script(
+            "match",
+            &format!(
+                "#!/bin/sh\necho '{{\"events_version\":{EXPECTED_EVENTS_VERSION},\"commands\":[]}}'\n"
+            ),
+        );
+        let payload = check_backend_contract(&script).expect("matching contract should succeed");
+        assert_eq!(payload.events_version, EXPECTED_EVENTS_VERSION);
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_backend_contract_rejects_mismatched_events_version() {
+        let script = write_temp_contract_script(
+            "mismatch",
+            "#!/bin/sh\necho '{\"events_version\":99,\"commands\":[]}'\n",
+        );
+        let err = check_backend_contract(&script).expect_err("mismatched version must fail");
+        assert!(
+            err.contains("events_version=99"),
+            "error should report backend version, got: {err}"
+        );
+        assert!(
+            err.contains(&format!("events_version={EXPECTED_EVENTS_VERSION}")),
+            "error should report expected version, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_backend_contract_rejects_invalid_json_and_nonzero_exit() {
+        let invalid = write_temp_contract_script("invalid", "#!/bin/sh\necho 'not-json'\n");
+        let err = check_backend_contract(&invalid).expect_err("invalid JSON must fail");
+        assert!(
+            err.contains("invalid `--contract` JSON"),
+            "expected invalid JSON error, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(invalid.parent().unwrap());
+
+        let failing = write_temp_contract_script(
+            "failing",
+            "#!/bin/sh\necho 'unknown flag --contract' >&2\nexit 1\n",
+        );
+        let err = check_backend_contract(&failing).expect_err("non-zero exit must fail");
+        assert!(
+            err.contains("`--contract` failed"),
+            "expected contract failed error, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(failing.parent().unwrap());
     }
 
     #[test]

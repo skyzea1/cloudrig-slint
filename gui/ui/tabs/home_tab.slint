@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic, BootstrapStageRow } from "../types.slint";
-import { Card, SectionHeading, Divider, StatusPill, TargetBadge, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, Divider, StatusPill, TargetBadge, ActionButton, MetricTile, CalloutBanner, LiveStatusText, LabeledLineEdit } from "../components.slint";
 
 component BootstrapStageItem inherits Rectangle {
     in property <BootstrapStageRow> stage;
@@ -39,21 +39,21 @@ component BootstrapStageItem inherits Rectangle {
     accessible-description: root.stage.state-label;
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        padding-top: 6px;
-        padding-bottom: 6px;
-        spacing: 8px;
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        padding-top: Theme.space-xs;
+        padding-bottom: Theme.space-xs;
+        spacing: Theme.space-sm;
         alignment: space-between;
 
         HorizontalLayout {
-            spacing: 8px;
+            spacing: Theme.space-sm;
             alignment: start;
 
             Rectangle {
                 width: 18px;
                 height: 18px;
-                border-radius: 9px;
+                border-radius: Theme.radius-pill;
                 border-width: 1px;
                 border-color: root.badge-color;
                 background: transparent;
@@ -71,13 +71,13 @@ component BootstrapStageItem inherits Rectangle {
 
             Text {
                 text: "\{root.stage.index}. \{root.stage.name}";
-                color: root.is-failed ? #FFDAD6
+                color: root.is-failed ? Theme.text-on-danger
                     : (root.is-ok || root.is-running || root.is-warn) ? Theme.text-primary
                     : Theme.text-muted;
                 font-size: Theme.font-sm;
                 font-weight: (root.is-failed || root.is-running) ? 600 : 400;
                 vertical-alignment: center;
-                overflow: elide;
+                wrap: word-wrap;
             }
         }
 
@@ -85,7 +85,7 @@ component BootstrapStageItem inherits Rectangle {
             text: root.stage.state-label;
             color: root.badge-color;
             font-size: Theme.font-xs;
-            font-family: "Consolas";
+            font-family: Theme.font-mono;
             font-weight: 600;
             vertical-alignment: center;
             horizontal-stretch: 0;
@@ -94,6 +94,7 @@ component BootstrapStageItem inherits Rectangle {
 }
 
 export component HomeTab inherits VerticalLayout {
+    in property <bool> compact: false;
     spacing: Theme.space-md;
     alignment: start;
 
@@ -104,6 +105,8 @@ export component HomeTab inherits VerticalLayout {
         action-label: "Open Setup";
         accent: Theme.accent-amber;
         bg: Theme.accent-amber-soft;
+        live-region: AccessibleLiveness.polite;
+        accessible-prefix: "Setup required";
         action-clicked => {
             AppLogic.request-tab-switch(1);
         }
@@ -116,8 +119,10 @@ export component HomeTab inherits VerticalLayout {
         action-ghost: true;
         show-alert-icon: true;
         accent: Theme.accent-red;
-        text-color: #FFDAD6;
+        text-color: Theme.text-on-danger;
         bg: Theme.accent-red-soft;
+        live-region: AccessibleLiveness.assertive;
+        accessible-prefix: "Error";
         primary-action-clicked => {
             AppLogic.dismiss-preflight-error();
             AppLogic.request-tab-switch(1);
@@ -133,7 +138,7 @@ export component HomeTab inherits VerticalLayout {
         action-ghost: true;
         show-alert-icon: true;
         accent: AppState.session-warning-level >= 2 ? Theme.accent-red : Theme.accent-amber;
-        text-color: AppState.session-warning-level >= 2 ? #FFDAD6 : Theme.accent-amber;
+        text-color: AppState.session-warning-level >= 2 ? Theme.text-on-danger : Theme.accent-amber;
         bg: AppState.session-warning-level >= 2 ? Theme.accent-red-soft : Theme.accent-amber-soft;
         action-clicked => { AppLogic.dismiss-session-warning(); }
     }
@@ -159,21 +164,24 @@ export component HomeTab inherits VerticalLayout {
         border-color: Theme.accent-red;
         border-width: 1px;
         border-radius: Theme.radius-md;
+        accessible-role: region;
+        accessible-label: "Error tip: \{AppState.error-hint}";
+        accessible-live-region: AccessibleLiveness.assertive;
 
         HorizontalLayout {
-            padding: 12px;
-            spacing: 10px;
+            padding: Theme.space-md;
+            spacing: Theme.space-sm;
             alignment: space-between;
 
             HorizontalLayout {
-                spacing: 10px;
+                spacing: Theme.space-sm;
                 horizontal-stretch: 1;
                 alignment: start;
 
                 Rectangle {
                     width: 20px;
                     height: 20px;
-                    border-radius: 10px;
+                    border-radius: Theme.radius-pill;
                     border-width: 1.5px;
                     border-color: Theme.accent-red;
                     background: transparent;
@@ -191,17 +199,18 @@ export component HomeTab inherits VerticalLayout {
 
                 Text {
                     text: "Bootstrap Failed: VM provisioning encountered an error. Review the bootstrap logs below and stop the VM to halt GPU charges.";
-                    color: #FFDAD6;
+                    color: Theme.text-on-danger;
                     font-size: Theme.font-sm;
                     font-weight: 600;
                     wrap: word-wrap;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
+                    accessible-live-region: AccessibleLiveness.assertive;
                 }
             }
 
             HorizontalLayout {
-                spacing: 6px;
+                spacing: Theme.space-xs;
                 alignment: end;
 
                 ActionButton {
@@ -227,7 +236,7 @@ export component HomeTab inherits VerticalLayout {
     Card {
         accessible-title: "\{AppState.provider-short} Cloud Rig";
 
-        HorizontalLayout {
+        if !root.compact : HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
 
@@ -241,7 +250,7 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 if AppState.active-target-name != "" : Rectangle {
-                    height: 24px;
+                    min-height: 24px;
                     vertical-stretch: 0;
                     background: AppState.active-target-is-selected ? Theme.accent-sky-soft : Theme.bg-input;
                     border-color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.border-strong;
@@ -249,10 +258,10 @@ export component HomeTab inherits VerticalLayout {
                     border-radius: Theme.radius-sm;
 
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        padding-top: 2px;
-                        padding-bottom: 2px;
+                        padding-left: Theme.space-sm;
+                        padding-right: Theme.space-sm;
+                        padding-top: Theme.space-xs;
+                        padding-bottom: Theme.space-xs;
                         alignment: center;
 
                         Text {
@@ -263,7 +272,7 @@ export component HomeTab inherits VerticalLayout {
                             font-size: Theme.font-xs;
                             font-weight: 600;
                             vertical-alignment: center;
-                            overflow: elide;
+                            wrap: word-wrap;
                         }
                     }
                 }
@@ -272,9 +281,9 @@ export component HomeTab inherits VerticalLayout {
                     text: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING")
                         ? AppState.vm-state
                         : AppState.boot-wait-active
-                            ? "● BOOTING · \{AppState.boot-elapsed-text}"
+                            ? "BOOTING · \{AppState.boot-elapsed-text}"
                             : (AppState.vm-running && AppState.sunshine-ready)
-                                ? "● ONLINE READY"
+                                ? "ONLINE READY"
                                 : AppState.vm-state;
                     accent: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky
                         : AppState.boot-wait-active ? Theme.accent-sky
@@ -292,7 +301,7 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 if AppState.session-active : StatusPill {
-                    text: AppState.session-phase == "stopping" ? "● AUTO-STOPPING..." : "● STREAMING LIVE";
+                    text: AppState.session-phase == "stopping" ? "AUTO-STOPPING..." : "STREAMING LIVE";
                     accent: AppState.session-phase == "stopping" ? Theme.accent-amber : Theme.accent-sky;
                     bg: AppState.session-phase == "stopping" ? Theme.accent-amber-soft : Theme.accent-sky-soft;
                 }
@@ -313,6 +322,84 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
+        if root.compact : VerticalLayout {
+            spacing: Theme.space-xs;
+
+            SectionHeading {
+                text: "\{AppState.provider-short} Cloud Rig";
+                level: 2;
+            }
+
+            if AppState.active-target-name != "" : Rectangle {
+                vertical-stretch: 0;
+                background: AppState.active-target-is-selected ? Theme.accent-sky-soft : Theme.bg-input;
+                border-color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.border-strong;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+
+                HorizontalLayout {
+                    padding-left: Theme.space-sm;
+                    padding-right: Theme.space-sm;
+                    padding-top: Theme.space-xs;
+                    padding-bottom: Theme.space-xs;
+
+                    Text {
+                        text: AppState.active-target-location != ""
+                            ? "Managing: \{AppState.active-target-name} (\{AppState.active-target-location}) · \{AppState.active-target-source}"
+                            : "Managing: \{AppState.active-target-name} · \{AppState.active-target-source}";
+                        color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-xs;
+                alignment: start;
+
+                StatusPill {
+                    text: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING")
+                        ? AppState.vm-state
+                        : AppState.boot-wait-active
+                            ? "BOOTING · \{AppState.boot-elapsed-text}"
+                            : (AppState.vm-running && AppState.sunshine-ready)
+                                ? "ONLINE READY"
+                                : AppState.vm-state;
+                    accent: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky
+                        : AppState.boot-wait-active ? Theme.accent-sky
+                        : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green
+                        : AppState.vm-running ? Theme.accent-sky
+                        : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber
+                        : AppState.vm-missing ? Theme.text-muted
+                        : Theme.accent-sky;
+                    bg: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky-soft
+                        : AppState.boot-wait-active ? Theme.accent-sky-soft
+                        : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green-soft
+                        : AppState.vm-running ? Theme.accent-sky-soft
+                        : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber-soft
+                        : Theme.bg-input;
+                }
+
+                if AppState.boot-wait-active || AppState.vm-running : StatusPill {
+                    text: AppState.sunshine-ready ? "Sunshine: Online" : "Sunshine: Checking...";
+                    accent: AppState.sunshine-ready ? Theme.accent-green : Theme.text-muted;
+                    bg: AppState.sunshine-ready ? Theme.accent-green-soft : Theme.bg-input;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: start;
+                StatusPill {
+                    text: AppState.auto-stop-on-exit ? "Auto-Stop on Exit: ON" : "Auto-Stop on Exit: OFF";
+                    accent: AppState.auto-stop-on-exit ? Theme.accent-green : Theme.accent-amber;
+                    bg: AppState.auto-stop-on-exit ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                }
+            }
+        }
+
         // Compact Active-VM Target Switcher (keeps target switching on HomeTab even when Multi-VM Tracker is relocated)
         if AppState.cloud-synced && !AppState.cloud-syncing && AppState.active-vms.length > 0 : HorizontalLayout {
             spacing: Theme.space-xs;
@@ -327,7 +414,7 @@ export component HomeTab inherits VerticalLayout {
             }
 
             for vm in AppState.active-vms : ActionButton {
-                text: vm.selected ? "● \{vm.name}" : vm.name;
+                text: vm.selected ? "\{vm.name}" : vm.name;
                 variant: vm.selected ? "primary" : "secondary";
                 compact: true;
                 enabled: !vm.selected && !AppState.vm-action-busy;
@@ -335,8 +422,33 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
-        // 4-Column KPI Strip
-        HorizontalLayout {
+        // 4-Column KPI Strip (stacks vertically below 840px)
+        if !root.compact : HorizontalLayout {
+            spacing: Theme.space-sm;
+
+            MetricTile {
+                label: "LOCATION";
+                value: AppState.vm-location;
+            }
+            MetricTile {
+                label: "MACHINE TYPE";
+                value: AppState.vm-shape;
+            }
+            MetricTile {
+                label: "EST. HOURLY RATE";
+                value: AppState.vm-spot-rate;
+                value-color: Theme.accent-sky;
+            }
+            MetricTile {
+                label: "SESSION TIMER";
+                value: AppState.boot-wait-active ? "Starting..." : AppState.vm-session-timer;
+                value-color: AppState.boot-wait-active ? Theme.accent-sky
+                    : AppState.vm-running ? Theme.accent-green
+                    : Theme.text-muted;
+            }
+        }
+
+        if root.compact : VerticalLayout {
             spacing: Theme.space-sm;
 
             MetricTile {
@@ -375,8 +487,8 @@ export component HomeTab inherits VerticalLayout {
             HorizontalLayout {
                 padding-left: Theme.space-md;
                 padding-right: Theme.space-md;
-                padding-top: 8px;
-                padding-bottom: 8px;
+                padding-top: Theme.space-sm;
+                padding-bottom: Theme.space-sm;
                 spacing: Theme.space-md;
                 alignment: space-between;
 
@@ -389,8 +501,7 @@ export component HomeTab inherits VerticalLayout {
                         accessible-role: none;
                         width: 8px;
                         height: 8px;
-                        y: 6px;
-                        border-radius: 4px;
+                        border-radius: Theme.radius-xs;
                         background: AppState.session-phase == "stopping" ? Theme.accent-amber : Theme.accent-green;
                     }
 
@@ -430,6 +541,9 @@ export component HomeTab inherits VerticalLayout {
             border-width: 1px;
             border-radius: Theme.radius-md;
             vertical-stretch: 0;
+            accessible-role: region;
+            accessible-label: "VM boot readiness progress";
+            accessible-live-region: AccessibleLiveness.polite;
 
             HorizontalLayout {
                 padding: Theme.space-md;
@@ -438,10 +552,11 @@ export component HomeTab inherits VerticalLayout {
                 // Step 1: VM Started
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
+                        accessible-role: none;
                         text: AppState.boot-step-1-state == "ok" ? "✓"
                             : AppState.boot-step-1-state == "running" ? "↻" : "○";
                         color: AppState.boot-step-1-state == "ok" ? Theme.accent-green
@@ -453,7 +568,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: "VM Started";
@@ -467,6 +582,7 @@ export component HomeTab inherits VerticalLayout {
                             color: AppState.boot-step-1-state == "ok" ? Theme.accent-green : Theme.text-muted;
                             font-size: Theme.font-xs;
                             wrap: word-wrap;
+                            accessible-live-region: AccessibleLiveness.polite;
                         }
                     }
                 }
@@ -474,10 +590,11 @@ export component HomeTab inherits VerticalLayout {
                 // Step 2: IP Assigned
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
+                        accessible-role: none;
                         text: AppState.boot-step-2-state == "ok" ? "✓"
                             : AppState.boot-step-2-state == "running" ? "↻" : "○";
                         color: AppState.boot-step-2-state == "ok" ? Theme.accent-green
@@ -489,7 +606,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: AppState.boot-step-2-title;
@@ -503,6 +620,7 @@ export component HomeTab inherits VerticalLayout {
                             color: AppState.boot-step-2-state == "ok" ? Theme.accent-green : Theme.text-muted;
                             font-size: Theme.font-xs;
                             wrap: word-wrap;
+                            accessible-live-region: AccessibleLiveness.polite;
                         }
                     }
                 }
@@ -510,10 +628,11 @@ export component HomeTab inherits VerticalLayout {
                 // Step 3: Tailscale Online
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
+                        accessible-role: none;
                         text: AppState.boot-step-3-state == "ok" ? "✓"
                             : AppState.boot-step-3-state == "running" ? "↻" : "○";
                         color: AppState.boot-step-3-state == "ok" ? Theme.accent-green
@@ -525,7 +644,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: "Tailscale Online";
@@ -539,6 +658,7 @@ export component HomeTab inherits VerticalLayout {
                             color: AppState.boot-step-3-state == "ok" ? Theme.accent-green : Theme.text-muted;
                             font-size: Theme.font-xs;
                             wrap: word-wrap;
+                            accessible-live-region: AccessibleLiveness.polite;
                         }
                     }
                 }
@@ -546,10 +666,11 @@ export component HomeTab inherits VerticalLayout {
                 // Step 4: Sunshine Ready (47989)
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
+                        accessible-role: none;
                         text: AppState.boot-step-4-state == "ok" ? "✓"
                             : AppState.boot-step-4-state == "running" ? "↻" : "○";
                         color: AppState.boot-step-4-state == "ok" ? Theme.accent-green
@@ -561,7 +682,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: AppState.boot-step-4-title;
@@ -575,6 +696,7 @@ export component HomeTab inherits VerticalLayout {
                             color: AppState.boot-step-4-state == "ok" ? Theme.accent-green : Theme.text-muted;
                             font-size: Theme.font-xs;
                             wrap: word-wrap;
+                            accessible-live-region: AccessibleLiveness.polite;
                         }
                     }
                 }
@@ -590,8 +712,8 @@ export component HomeTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
+                padding: Theme.space-md;
+                spacing: Theme.space-sm;
 
                 HorizontalLayout {
                     alignment: space-between;
@@ -600,7 +722,6 @@ export component HomeTab inherits VerticalLayout {
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
                         font-weight: 700;
-                        letter-spacing: 0.6px;
                         vertical-alignment: center;
                     }
                     ActionButton {
@@ -617,19 +738,19 @@ export component HomeTab inherits VerticalLayout {
                     spacing: Theme.space-lg;
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text { text: "OS"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
                         Text { text: AppState.spec-os-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
                     }
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text { text: "Storage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
                         Text { text: AppState.spec-storage-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
                     }
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text { text: "Stream"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
                         Text { text: AppState.spec-stream-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
@@ -672,7 +793,7 @@ export component HomeTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             VerticalLayout {
-                padding: 10px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-sm;
 
                 Text {
@@ -680,7 +801,6 @@ export component HomeTab inherits VerticalLayout {
                     color: Theme.text-muted;
                     font-size: Theme.font-xs;
                     font-weight: 700;
-                    letter-spacing: 0.6px;
                 }
 
                 HorizontalLayout {
@@ -763,7 +883,7 @@ export component HomeTab inherits VerticalLayout {
                     }
                 }
                 if !AppState.boot-wait-active : VerticalLayout {
-                    spacing: 4px;
+                    spacing: Theme.space-xs;
                     alignment: start;
 
                     ActionButton {
@@ -837,7 +957,7 @@ export component HomeTab inherits VerticalLayout {
                     enabled: !AppState.vm-action-busy && !AppState.session-active && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy && !AppState.vm-missing;
                     loading: AppState.vm-action-busy && AppState.active-action-kind == "delete-vm";
                     loading-text: "Deleting...";
-                    clicked => { AppState.confirm-destroy-open = true; }
+                    clicked => { AppLogic.request-destroy-box(); }
                 }
 
                 ActionButton {
@@ -875,12 +995,12 @@ export component HomeTab inherits VerticalLayout {
 
                 if AppState.own-host != "" : StatusPill {
                     text: AppState.own-status == "ONLINE"
-                        ? "● ONLINE · Sunshine Ready"
+                        ? "ONLINE · Sunshine Ready"
                         : AppState.own-status == "WAKING"
-                            ? "● WAKING"
+                            ? "WAKING"
                             : AppState.own-status == "CHECKING"
-                                ? "● CHECKING"
-                                : "● OFFLINE";
+                                ? "CHECKING"
+                                : "OFFLINE";
                     accent: AppState.own-status == "ONLINE" ? Theme.accent-green
                         : AppState.own-status == "WAKING" ? Theme.accent-amber
                         : AppState.own-status == "CHECKING" ? Theme.accent-sky
@@ -902,11 +1022,11 @@ export component HomeTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             HorizontalLayout {
-                padding: 10px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-lg;
 
                 HorizontalLayout {
-                    spacing: 6px;
+                    spacing: Theme.space-xs;
                     horizontal-stretch: 1;
                     alignment: start;
 
@@ -927,12 +1047,12 @@ export component HomeTab inherits VerticalLayout {
                         font-size: Theme.font-xs;
                         font-weight: 600;
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;
                     }
                 }
 
                 HorizontalLayout {
-                    spacing: 6px;
+                    spacing: Theme.space-xs;
                     horizontal-stretch: 1;
                     alignment: start;
 
@@ -949,7 +1069,7 @@ export component HomeTab inherits VerticalLayout {
                         font-size: Theme.font-xs;
                         font-weight: 600;
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;
                     }
                 }
             }
@@ -986,6 +1106,7 @@ export component HomeTab inherits VerticalLayout {
 
             ActionButton {
                 text: AppState.own-host != "" ? "Edit" : "Configure Own PC";
+                accessible-name: AppState.own-host != "" ? "Edit Own PC settings" : "Configure Own PC";
                 variant: "secondary";
                 compact: true;
                 clicked => {
@@ -1071,7 +1192,7 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 if AppState.bootstrap-source != "" : Rectangle {
-                    height: 24px;
+                    min-height: 24px;
                     vertical-stretch: 0;
                     background: Theme.bg-card-alt;
                     border-color: Theme.border-subtle;
@@ -1079,8 +1200,8 @@ export component HomeTab inherits VerticalLayout {
                     border-radius: Theme.radius-sm;
 
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
+                        padding-left: Theme.space-sm;
+                        padding-right: Theme.space-sm;
                         alignment: center;
 
                         Text {
@@ -1124,8 +1245,8 @@ export component HomeTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             VerticalLayout {
-                padding: 10px;
-                spacing: 4px;
+                padding: Theme.space-sm;
+                spacing: Theme.space-xs;
 
                 Text {
                     text: "How to pair Moonlight:";
@@ -1164,7 +1285,9 @@ export component HomeTab inherits VerticalLayout {
             input-width: 110px;
             input-height: 32px;
             placeholder-text: "1234";
+            error-text: AppState.pair-pin-error;
             text <=> AppState.pair-pin;
+            edited => { AppLogic.validate-pair-pin(); }
 
             ActionButton {
                 text: "Open Moonlight";
@@ -1204,13 +1327,13 @@ export component HomeTab inherits VerticalLayout {
 
             HorizontalLayout {
                 padding: Theme.space-md;
-                spacing: 10px;
+                spacing: Theme.space-sm;
                 alignment: start;
 
                 Rectangle {
                     width: 22px;
                     height: 22px;
-                    border-radius: 11px;
+                    border-radius: Theme.radius-pill;
                     border-width: 1.5px;
                     border-color: Theme.accent-red;
                     background: transparent;
@@ -1227,7 +1350,7 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 VerticalLayout {
-                    spacing: 4px;
+                    spacing: Theme.space-xs;
                     horizontal-stretch: 1;
 
                     Text {
@@ -1240,7 +1363,7 @@ export component HomeTab inherits VerticalLayout {
 
                     if AppState.bootstrap-failure-reason != "" : Text {
                         text: AppState.bootstrap-failure-reason;
-                        color: #FFDAD6;
+                        color: Theme.text-on-danger;
                         font-size: Theme.font-sm;
                         wrap: word-wrap;
                     }
@@ -1273,7 +1396,7 @@ export component HomeTab inherits VerticalLayout {
 
                 VerticalLayout {
                     horizontal-stretch: 1;
-                    spacing: 4px;
+                    spacing: Theme.space-xs;
                     for stage in AppState.bootstrap-stages-left : BootstrapStageItem {
                         stage: stage;
                     }
@@ -1281,7 +1404,7 @@ export component HomeTab inherits VerticalLayout {
 
                 if AppState.bootstrap-stages-right.length > 0 : VerticalLayout {
                     horizontal-stretch: 1;
-                    spacing: 4px;
+                    spacing: Theme.space-xs;
                     for stage in AppState.bootstrap-stages-right : BootstrapStageItem {
                         stage: stage;
                     }
@@ -1294,7 +1417,7 @@ export component HomeTab inherits VerticalLayout {
             spacing: Theme.space-sm;
 
             console-toggle := Rectangle {
-                height: 34px;
+                min-height: 34px;
                 vertical-stretch: 0;
                 background: console-ta.has-hover ? Theme.bg-hover : Theme.bg-card-alt;
                 border-color: console-fs.has-focus ? Theme.focus-ring : Theme.border-subtle;
@@ -1322,8 +1445,8 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
+                    padding-left: Theme.space-md;
+                    padding-right: Theme.space-md;
                     alignment: space-between;
 
                     Text {
@@ -1337,7 +1460,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     Text {
-                        text: AppState.bootstrap-console-expanded ? "▴" : "▾";
+                        text: AppState.bootstrap-console-expanded ? "^" : "v";
                         color: Theme.text-muted;
                         font-size: Theme.font-sm;
                         vertical-alignment: center;
@@ -1359,16 +1482,20 @@ export component HomeTab inherits VerticalLayout {
                 border-width: 1px;
                 border-radius: Theme.radius-sm;
                 vertical-stretch: 0;
+                accessible-role: region;
+                accessible-label: "Bootstrap output";
+                accessible-live-region: AccessibleLiveness.polite;
 
                 VerticalLayout {
-                    padding: 10px;
-                    spacing: 4px;
+                    padding: Theme.space-sm;
+                    spacing: Theme.space-xs;
                     for line in AppState.bootstrap-lines : Text {
                         text: line;
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
-                        font-family: "Consolas";
+                        font-family: Theme.font-mono;
                         wrap: word-wrap;
+                        accessible-live-region: AccessibleLiveness.polite;
                     }
                 }
             }
