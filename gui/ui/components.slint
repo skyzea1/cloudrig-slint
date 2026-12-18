@@ -1,4 +1,4 @@
-import { ComboBox, LineEdit, Slider } from "std-widgets.slint";
+import { CheckBox, ComboBox, LineEdit, Slider } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 export component Divider inherits Rectangle {
@@ -871,10 +871,17 @@ export component LabeledLineEdit inherits VerticalLayout {
     in property <InputType> input-type: InputType.text;
     in property <bool> enabled: true;
     in property <bool> read-only: false;
+    in property <string> error-text: "";
     in-out property <string> text;
     callback edited(string);
     callback accepted(string);
 
+    property <string> computed-accessible-description:
+        root.error-text != ""
+            ? (root.hint != "" ? "\{root.hint} Error: \{root.error-text}" : "Error: \{root.error-text}")
+            : root.hint;
+
+    spacing: root.error-text != "" ? 4px : 0px;
     alignment: start;
     vertical-stretch: 0;
     horizontal-stretch: root.input-width > 0px ? 0 : 1;
@@ -894,23 +901,45 @@ export component LabeledLineEdit inherits VerticalLayout {
         input-width: root.input-width;
         row-alignment: root.input-width > 0px ? LayoutAlignment.start : LayoutAlignment.stretch;
 
-        LineEdit {
+        Rectangle {
             height: root.input-height;
             min-width: root.input-width > 0px ? root.input-width : 0px;
             max-width: root.input-width > 0px ? root.input-width : 100000px;
             horizontal-stretch: root.input-width > 0px ? 0 : 1;
-            placeholder-text: root.placeholder-text;
-            input-type: root.input-type;
-            enabled: root.enabled;
-            read-only: root.read-only;
-            text <=> root.text;
-            accessible-label: field.computed-accessible-label;
-            accessible-description: root.hint;
-            edited(val) => { root.edited(val); }
-            accepted(val) => { root.accepted(val); }
+            border-color: root.error-text != "" ? Theme.accent-red : transparent;
+            border-width: root.error-text != "" ? 1.5px : 0px;
+            border-radius: Theme.radius-sm;
+            background: transparent;
+
+            HorizontalLayout {
+                padding: root.error-text != "" ? 1px : 0px;
+
+                LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: root.placeholder-text;
+                    input-type: root.input-type;
+                    enabled: root.enabled;
+                    read-only: root.read-only;
+                    text <=> root.text;
+                    accessible-label: field.computed-accessible-label;
+                    accessible-description: root.computed-accessible-description;
+                    edited(val) => { root.edited(val); }
+                    accepted(val) => { root.accepted(val); }
+                }
+            }
         }
 
         @children
+    }
+
+    if root.error-text != "" : Text {
+        text: "Error: \{root.error-text}";
+        color: Theme.accent-red;
+        font-size: Theme.font-xs;
+        font-weight: 600;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+        accessible-live-region: AccessibleLiveness.assertive;
     }
 }
 
@@ -1125,6 +1154,307 @@ export component AccessibleToast inherits Rectangle {
                     height: 28px;
                     compact: true;
                     clicked => { root.dismiss(); }
+                }
+            }
+        }
+    }
+}
+
+export component ConfirmActionModal inherits Rectangle {
+    in property <string> title: "Confirm Action";
+    in property <string> target-header: "TARGET CLOUD RESOURCE";
+    in property <string> target-name: "";
+    in property <string> target-source: "";
+    in property <bool> target-is-selected: false;
+    in property <string> target-location-label: "Zone:";
+    in property <string> target-location: "";
+    in property <string> target-rate-label: "Estimated Rate:";
+    in property <string> target-rate: "";
+    in property <string> target-instance-id: "";
+    in property <string> impact: "";
+    in property <string> impact-checked: "";
+    in property <string> confirm-label: "Confirm";
+    in property <string> confirm-label-checked: "";
+    in property <string> confirm-variant: "primary"; // "success" | "primary" | "danger"
+    in property <bool> show-checkbox: false;
+    in property <string> checkbox-label: "";
+    in-out property <bool> checkbox-checked: false;
+
+    callback cancel();
+    callback confirm();
+
+    property <bool> is-danger: root.confirm-variant == "danger";
+    property <color> accent-color: root.is-danger ? Theme.accent-red : Theme.accent-sky;
+    property <string> active-impact:
+        (root.show-checkbox && root.checkbox-checked && root.impact-checked != "")
+            ? root.impact-checked
+            : root.impact;
+    property <string> active-confirm-label:
+        (root.show-checkbox && root.checkbox-checked && root.confirm-label-checked != "")
+            ? root.confirm-label-checked
+            : root.confirm-label;
+
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    background: #000000aa;
+
+    init => {
+        cancel-btn.focus-button();
+    }
+
+    TouchArea {
+        clicked => {
+            if (!cancel-btn.has-focus && !confirm-btn.has-focus) {
+                cancel-btn.focus-button();
+            }
+        }
+    }
+
+    modal-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancel();
+                return accept;
+            }
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+                    if (root.show-checkbox) {
+                        if (cancel-btn.has-focus) {
+                            option-checkbox.focus();
+                        } else if (confirm-btn.has-focus) {
+                            cancel-btn.focus-button();
+                        } else {
+                            confirm-btn.focus-button();
+                        }
+                    } else {
+                        if (cancel-btn.has-focus) {
+                            confirm-btn.focus-button();
+                        } else {
+                            cancel-btn.focus-button();
+                        }
+                    }
+                    return accept;
+                }
+                if (event.text == Key.Tab) {
+                    if (root.show-checkbox) {
+                        if (cancel-btn.has-focus) {
+                            confirm-btn.focus-button();
+                        } else if (confirm-btn.has-focus) {
+                            option-checkbox.focus();
+                        } else {
+                            cancel-btn.focus-button();
+                        }
+                    } else {
+                        if (cancel-btn.has-focus) {
+                            confirm-btn.focus-button();
+                        } else {
+                            cancel-btn.focus-button();
+                        }
+                    }
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 490px;
+                    vertical-stretch: 0;
+                    background: Theme.bg-card;
+                    border-color: root.accent-color;
+                    border-width: 1px;
+                    border-radius: Theme.radius-lg;
+                    clip: true;
+
+                    accessible-role: groupbox;
+                    accessible-label: root.title;
+                    accessible-description: root.active-impact;
+
+                    VerticalLayout {
+                        spacing: 0px;
+                        alignment: start;
+
+                        Rectangle {
+                            height: 3px;
+                            background: root.accent-color;
+                        }
+
+                        VerticalLayout {
+                            padding: Theme.space-xl;
+                            spacing: Theme.space-md;
+                            alignment: start;
+
+                            SectionHeading {
+                                text: root.title;
+                                level: 2;
+                            }
+
+                            // Target Resource Identity Box
+                            Rectangle {
+                                background: Theme.bg-input;
+                                border-color: root.is-danger ? Theme.accent-red : Theme.border-subtle;
+                                border-width: 1px;
+                                border-radius: Theme.radius-sm;
+                                vertical-stretch: 0;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 6px;
+
+                                    Text {
+                                        text: root.target-header;
+                                        color: root.accent-color;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: Theme.space-sm;
+                                        Text {
+                                            text: "Name:";
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.target-name != "" ? root.target-name : "—";
+                                            color: Theme.text-primary;
+                                            font-size: Theme.font-sm;
+                                            font-weight: 700;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        if root.target-source != "" : Text {
+                                            text: root.target-source;
+                                            color: root.target-is-selected ? Theme.accent-sky : Theme.text-muted;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                        }
+                                    }
+
+                                    if root.target-location != "" : HorizontalLayout {
+                                        spacing: Theme.space-sm;
+                                        Text {
+                                            text: root.target-location-label;
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.target-location;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    if root.target-rate != "" : HorizontalLayout {
+                                        spacing: Theme.space-sm;
+                                        Text {
+                                            text: root.target-rate-label;
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.target-rate;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                            horizontal-stretch: 1;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    if root.target-instance-id != "" : HorizontalLayout {
+                                        spacing: Theme.space-sm;
+                                        Text {
+                                            text: "Instance ID:";
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-xs;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.target-instance-id;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-xs;
+                                            font-family: "Consolas";
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.active-impact != "" : Text {
+                                text: root.active-impact;
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-body;
+                                wrap: word-wrap;
+                            }
+
+                            VerticalLayout {
+                                spacing: 0px;
+
+                                Rectangle {
+                                    visible: root.show-checkbox;
+                                    height: root.show-checkbox ? self.preferred-height : 0px;
+                                    clip: true;
+                                    background: Theme.bg-input;
+                                    border-color: root.checkbox-checked ? Theme.accent-red : Theme.border-subtle;
+                                    border-width: root.show-checkbox ? 1px : 0px;
+                                    border-radius: Theme.radius-sm;
+                                    vertical-stretch: 0;
+
+                                    HorizontalLayout {
+                                        padding: root.show-checkbox ? 10px : 0px;
+                                        option-checkbox := CheckBox {
+                                            enabled: root.show-checkbox;
+                                            text: root.checkbox-label;
+                                            checked <=> root.checkbox-checked;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: root.show-checkbox ? Theme.space-md : 0px;
+                                    background: transparent;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.space-sm;
+                                    alignment: end;
+
+                                    cancel-btn := ActionButton {
+                                        text: "Cancel";
+                                        variant: "secondary";
+                                        clicked => { root.cancel(); }
+                                    }
+                                    confirm-btn := ActionButton {
+                                        text: root.active-confirm-label;
+                                        variant: root.confirm-variant;
+                                        clicked => { root.confirm(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

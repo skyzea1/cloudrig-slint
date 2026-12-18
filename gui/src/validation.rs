@@ -1,11 +1,13 @@
-//! Strict validation for Safety tab fields matching Go internal/config/config.go.
+//! Strict validation for Machine, Config, Setup, Safety, and Home pairing fields.
+
+use std::net::IpAddr;
 
 pub fn validate_idle_min(val: &str) -> Option<String> {
     let trimmed = val.trim();
     match trimmed.parse::<i32>() {
         Ok(n) if n >= 5 => None,
-        Ok(_) => Some("Idle auto-stop must be at least 5 minutes".to_string()),
-        Err(_) => Some("Idle auto-stop must be a whole number (min 5)".to_string()),
+        Ok(_) => Some("Idle auto-stop must be at least 5 minutes (e.g. 15)".to_string()),
+        Err(_) => Some("Idle auto-stop must be a whole number of at least 5 (e.g. 15)".to_string()),
     }
 }
 
@@ -13,8 +15,210 @@ pub fn validate_max_session_hours(val: &str) -> Option<String> {
     let trimmed = val.trim();
     match trimmed.parse::<i32>() {
         Ok(n) if n >= 0 => None,
-        Ok(_) => Some("Max session cap must be 0 or greater".to_string()),
-        Err(_) => Some("Max session cap must be a whole number (0 = off)".to_string()),
+        Ok(_) => Some("Max session cap must be 0 or greater (e.g. 6)".to_string()),
+        Err(_) => Some("Max session cap must be a whole number, 0 = off (e.g. 6)".to_string()),
+    }
+}
+
+pub fn validate_custom_image_url(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Some(
+            "Custom image URL cannot contain spaces (e.g. https://example.com/win11.img.gz)"
+                .to_string(),
+        );
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"));
+    let Some(after_scheme) = rest else {
+        return Some(
+            "Custom image URL must start with http:// or https:// (e.g. https://example.com/win11.img.gz)"
+                .to_string(),
+        );
+    };
+    let host_port = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    if host.is_empty() {
+        return Some(
+            "Custom image URL must include a hostname (e.g. https://example.com/win11.img.gz)"
+                .to_string(),
+        );
+    }
+    None
+}
+
+pub fn validate_gcp_disk_gb(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    match trimmed.parse::<i32>() {
+        Ok(n) if (30..=65536).contains(&n) => None,
+        _ => Some("Boot disk must be a whole number between 30 and 65536 GB (e.g. 60)".to_string()),
+    }
+}
+
+pub fn validate_gcp_games_disk_gb(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    match trimmed.parse::<i32>() {
+        Ok(0) => None,
+        Ok(n) if (10..=65536).contains(&n) => None,
+        _ => Some(
+            "Games disk must be 0 (single disk) or between 10 and 65536 GB (e.g. 100)".to_string(),
+        ),
+    }
+}
+
+pub fn validate_aws_disk_gb(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    match trimmed.parse::<i32>() {
+        Ok(n) if (30..=16384).contains(&n) => None,
+        _ => Some(
+            "Root EBS volume must be a whole number between 30 and 16384 GB (e.g. 80)".to_string(),
+        ),
+    }
+}
+
+pub fn validate_aws_games_disk_gb(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    match trimmed.parse::<i32>() {
+        Ok(0) => None,
+        Ok(n) if (10..=16384).contains(&n) => None,
+        _ => Some(
+            "Games EBS volume must be 0 (single disk) or between 10 and 16384 GB (e.g. 100)"
+                .to_string(),
+        ),
+    }
+}
+
+pub fn validate_own_host(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Some(
+            "Host cannot contain spaces; use an IP or hostname (e.g. 192.168.1.50 or my-pc.ts.net)"
+                .to_string(),
+        );
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    if is_valid_hostname(trimmed) {
+        return None;
+    }
+    Some(
+        "Host must be a valid IPv4, IPv6, or hostname (e.g. 192.168.1.50 or my-pc.ts.net)"
+            .to_string(),
+    )
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+pub fn validate_mac_address(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sep = if trimmed.contains(':') && !trimmed.contains('-') {
+        ':'
+    } else if trimmed.contains('-') && !trimmed.contains(':') {
+        '-'
+    } else {
+        return Some(
+            "MAC address must be 6 hex octets separated by : or - (e.g. AA:BB:CC:DD:EE:FF)"
+                .to_string(),
+        );
+    };
+    let parts: Vec<&str> = trimmed.split(sep).collect();
+    if parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        None
+    } else {
+        Some(
+            "MAC address must be 6 hex octets separated by : or - (e.g. AA:BB:CC:DD:EE:FF)"
+                .to_string(),
+        )
+    }
+}
+
+pub fn validate_tailscale_auth_key(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("tskey-auth-") {
+        if !rest.is_empty() && !rest.chars().any(char::is_whitespace) {
+            return None;
+        }
+    }
+    Some(
+        "Tailscale auth key must start with tskey-auth- followed by key characters (e.g. tskey-auth-k12345CNTRL-abcdef)"
+            .to_string(),
+    )
+}
+
+pub fn validate_game_res(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if let Some((w_str, h_str)) = trimmed.split_once(['x', 'X']) {
+        if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) {
+            if w > 0 && h > 0 {
+                return None;
+            }
+        }
+    }
+    Some("Resolution must be WIDTHxHEIGHT positive integers (e.g. 1920x1080)".to_string())
+}
+
+pub fn validate_game_fps(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    match trimmed.parse::<u32>() {
+        Ok(n) if (15..=240).contains(&n) => None,
+        _ => Some("Frame rate must be a whole number between 15 and 240 FPS (e.g. 60)".to_string()),
+    }
+}
+
+pub fn validate_game_bitrate_kbps(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    match trimmed.parse::<u32>() {
+        Ok(n) if (1000..=500_000).contains(&n) => None,
+        _ => Some(
+            "Bitrate must be a whole number between 1000 and 500000 kbps (e.g. 20000)".to_string(),
+        ),
+    }
+}
+
+pub fn validate_pair_pin(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        None
+    } else {
+        Some("PIN must be 4 digits from 0000 to 9999 (e.g. 0429)".to_string())
     }
 }
 
@@ -846,6 +1050,209 @@ mod tests {
                 validate_timezone(invalid).is_some(),
                 "expected invalid tz: {invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn test_custom_image_url_validation() {
+        for valid in [
+            "",
+            "   ",
+            "http://example.com/win11.img.gz",
+            "https://storage.googleapis.com/bucket/image.vhd?token=abc",
+            "https://192.168.1.10:8080/win.img",
+            "http://[::1]:8080/image.raw",
+        ] {
+            assert!(
+                validate_custom_image_url(valid).is_none(),
+                "expected valid custom image url: {valid}"
+            );
+        }
+        for invalid in [
+            "ftp://example.com/win11.img",
+            "example.com/win11.img",
+            "https://",
+            "http:///path",
+            "https://example.com/my image.img",
+        ] {
+            let err = validate_custom_image_url(invalid)
+                .unwrap_or_else(|| panic!("expected invalid custom image url: {invalid}"));
+            assert!(err.contains("e.g."), "error should include example: {err}");
+        }
+    }
+
+    #[test]
+    fn test_disk_size_validators() {
+        // GCP Boot Disk: 30..=65536
+        for valid in ["30", "60", "65536", " 100 "] {
+            assert!(validate_gcp_disk_gb(valid).is_none(), "gcp boot: {valid}");
+        }
+        for invalid in ["", "0", "29", "65537", "-10", "abc", "60.5"] {
+            let err = validate_gcp_disk_gb(invalid)
+                .unwrap_or_else(|| panic!("expected invalid gcp boot disk: {invalid}"));
+            assert!(err.contains("e.g."), "error should include example: {err}");
+        }
+
+        // GCP Games Disk: 0 or 10..=65536
+        for valid in ["0", "10", "100", "65536"] {
+            assert!(
+                validate_gcp_games_disk_gb(valid).is_none(),
+                "gcp games: {valid}"
+            );
+        }
+        for invalid in ["", "1", "9", "65537", "-1", "xyz"] {
+            let err = validate_gcp_games_disk_gb(invalid)
+                .unwrap_or_else(|| panic!("expected invalid gcp games disk: {invalid}"));
+            assert!(err.contains("e.g."), "error should include example: {err}");
+        }
+
+        // AWS Root EBS: 30..=16384
+        for valid in ["30", "80", "16384"] {
+            assert!(validate_aws_disk_gb(valid).is_none(), "aws boot: {valid}");
+        }
+        for invalid in ["", "0", "29", "16385", "-5", "big"] {
+            let err = validate_aws_disk_gb(invalid)
+                .unwrap_or_else(|| panic!("expected invalid aws boot disk: {invalid}"));
+            assert!(err.contains("e.g."), "error should include example: {err}");
+        }
+
+        // AWS Games EBS: 0 or 10..=16384
+        for valid in ["0", "10", "100", "16384"] {
+            assert!(
+                validate_aws_games_disk_gb(valid).is_none(),
+                "aws games: {valid}"
+            );
+        }
+        for invalid in ["", "1", "9", "16385", "-1", "none"] {
+            let err = validate_aws_games_disk_gb(invalid)
+                .unwrap_or_else(|| panic!("expected invalid aws games disk: {invalid}"));
+            assert!(err.contains("e.g."), "error should include example: {err}");
+        }
+    }
+
+    #[test]
+    fn test_own_host_and_mac_validation() {
+        for valid in [
+            "",
+            "192.168.1.50",
+            "::1",
+            "2001:db8::1",
+            "my-pc",
+            "my-pc.ts.net",
+            "gaming-rig-01.local",
+        ] {
+            assert!(validate_own_host(valid).is_none(), "own host: {valid}");
+        }
+        for invalid in [
+            "my pc",
+            "192.168.1.50 extra",
+            "-badhost",
+            "badhost-",
+            "bad..host",
+            ".leading.dot",
+            "bad_underscore",
+            "http://192.168.1.50",
+        ] {
+            let err = validate_own_host(invalid)
+                .unwrap_or_else(|| panic!("expected invalid own host: {invalid}"));
+            assert!(err.contains("e.g."), "error should include example: {err}");
+        }
+
+        for valid in [
+            "",
+            "AA:BB:CC:DD:EE:FF",
+            "aa-bb-cc-dd-ee-ff",
+            "01:23:45:67:89:ab",
+        ] {
+            assert!(validate_mac_address(valid).is_none(), "mac: {valid}");
+        }
+        for invalid in [
+            "AA:BB:CC:DD:EE",
+            "AA:BB:CC:DD:EE:FF:00",
+            "AA:BB-CC:DD:EE:FF",
+            "GG:BB:CC:DD:EE:FF",
+            "AABBCCDDEEFF",
+            "AA:B:CC:DD:EE:FF",
+        ] {
+            let err = validate_mac_address(invalid)
+                .unwrap_or_else(|| panic!("expected invalid mac: {invalid}"));
+            assert!(
+                err.contains("AA:BB:CC:DD:EE:FF"),
+                "error should include example: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tailscale_auth_key_validation() {
+        for valid in ["", "   ", "tskey-auth-k12345CNTRL-abcdef", "tskey-auth-x"] {
+            assert!(
+                validate_tailscale_auth_key(valid).is_none(),
+                "tskey: {valid}"
+            );
+        }
+        for invalid in [
+            "tskey-auth-",
+            "tskey-auth-   ",
+            "tskey-auth-has space",
+            "tskey-api-12345",
+            "random-key",
+        ] {
+            let err = validate_tailscale_auth_key(invalid)
+                .unwrap_or_else(|| panic!("expected invalid tskey: {invalid}"));
+            assert!(err.contains("e.g."), "error should include example: {err}");
+        }
+    }
+
+    #[test]
+    fn test_streaming_and_pin_validation() {
+        for valid in ["1920x1080", "2560X1440", "1x1", "3840x2160"] {
+            assert!(validate_game_res(valid).is_none(), "res: {valid}");
+        }
+        for invalid in [
+            "",
+            "auto",
+            "1920",
+            "0x1080",
+            "1920x0",
+            "-1920x1080",
+            "1920x1080x60",
+            "abcd",
+        ] {
+            let err = validate_game_res(invalid)
+                .unwrap_or_else(|| panic!("expected invalid res: {invalid}"));
+            assert!(err.contains("e.g."), "error should include example: {err}");
+        }
+
+        for valid in ["15", "60", "240"] {
+            assert!(validate_game_fps(valid).is_none(), "fps: {valid}");
+        }
+        for invalid in ["", "0", "14", "241", "-60", "sixty"] {
+            let err = validate_game_fps(invalid)
+                .unwrap_or_else(|| panic!("expected invalid fps: {invalid}"));
+            assert!(err.contains("e.g."), "error should include example: {err}");
+        }
+
+        for valid in ["1000", "20000", "500000"] {
+            assert!(
+                validate_game_bitrate_kbps(valid).is_none(),
+                "bitrate: {valid}"
+            );
+        }
+        for invalid in ["", "0", "999", "500001", "-1000", "20mbps"] {
+            let err = validate_game_bitrate_kbps(invalid)
+                .unwrap_or_else(|| panic!("expected invalid bitrate: {invalid}"));
+            assert!(err.contains("e.g."), "error should include example: {err}");
+        }
+
+        for valid in ["0000", "0429", "9999", " 1234 "] {
+            assert!(validate_pair_pin(valid).is_none(), "pin: {valid}");
+        }
+        for invalid in ["", "123", "12345", "abcd", "12ab", "12 4"] {
+            let err = validate_pair_pin(invalid)
+                .unwrap_or_else(|| panic!("expected invalid pin: {invalid}"));
+            assert!(err.contains("0000"), "error should mention range: {err}");
+            assert!(err.contains("e.g."), "error should include example: {err}");
         }
     }
 

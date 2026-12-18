@@ -98,59 +98,38 @@ export component SafetyTab inherits VerticalLayout {
                 spacing: 0px;
                 alignment: start;
 
-                HorizontalLayout {
-                    spacing: Theme.space-md;
-                    alignment: start;
-
-                    LabeledLineEdit {
-                        label: "Idle Auto-Stop (minutes):";
-                        accessible-name-override: "Idle Auto-Stop (minutes)";
-                        hint: "Minutes of inactivity before the in-VM watchdog automatically stops the VM.";
-                        show-hint: false;
-                        label-font-weight: 400;
-                        row-spacing: Theme.space-sm;
-                        input-width: 84px;
-                        text <=> AppState.game-idle-min;
-                        edited => {
-                            AppState.safety-dirty = true;
-                            AppLogic.validate-safety-fields();
-                        }
-                    }
-
-                    LabeledLineEdit {
-                        label: "Max Session Cap (hours):";
-                        accessible-name-override: "Max Session Cap (hours)";
-                        hint: "Maximum continuous session duration in hours before automatic shutdown.";
-                        show-hint: false;
-                        label-font-weight: 400;
-                        row-spacing: Theme.space-sm;
-                        input-width: 84px;
-                        text <=> AppState.game-max-session-hours;
-                        edited => {
-                            AppState.safety-dirty = true;
-                            AppLogic.validate-safety-fields();
-                        }
+                LabeledLineEdit {
+                    label: "Idle Auto-Stop (minutes):";
+                    accessible-name-override: "Idle Auto-Stop (minutes)";
+                    hint: "Minutes of inactivity before the in-VM watchdog automatically stops the VM.";
+                    show-hint: false;
+                    label-font-weight: 400;
+                    row-spacing: Theme.space-sm;
+                    input-width: 84px;
+                    error-text: AppState.safety-idle-error;
+                    text <=> AppState.game-idle-min;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
                     }
                 }
 
-                LiveStatusText {
-                    text: AppState.safety-idle-error;
-                    text-color: Theme.accent-red;
-                    font-size: Theme.font-xs;
-                    live-region: AccessibleLiveness.assertive;
-                    collapse-when-empty: true;
-                    top-gap: 8px;
-                }
-                LiveStatusText {
-                    text: AppState.safety-max-session-error;
-                    text-color: Theme.accent-red;
-                    font-size: Theme.font-xs;
-                    live-region: AccessibleLiveness.assertive;
-                    collapse-when-empty: true;
-                    top-gap: 8px;
+                LabeledLineEdit {
+                    label: "Max Session Cap (hours):";
+                    accessible-name-override: "Max Session Cap (hours)";
+                    hint: "Maximum continuous session duration in hours before automatic shutdown.";
+                    show-hint: false;
+                    label-font-weight: 400;
+                    row-spacing: Theme.space-sm;
+                    input-width: 84px;
+                    error-text: AppState.safety-max-session-error;
+                    text <=> AppState.game-max-session-hours;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
                 }
             }
-
             // Inline Layer 2 VM Watchdog Sync Status Strip
             Rectangle {
                 background: AppState.watchdog-sync-state == "synced" ? Theme.accent-green-soft
@@ -334,6 +313,7 @@ export component SafetyTab inherits VerticalLayout {
                         input-width: 240px;
                         input-height: 32px;
                         placeholder-text: "e.g. Europe/Paris";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.gcp-timezone;
                         edited => {
                             AppState.safety-dirty = true;
@@ -351,6 +331,7 @@ export component SafetyTab inherits VerticalLayout {
                         input-width: 240px;
                         input-height: 32px;
                         placeholder-text: "e.g. Europe/Paris";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.aws-timezone;
                         edited => {
                             AppState.safety-dirty = true;
@@ -375,6 +356,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "5-field cron schedule (minute hour day month weekday), e.g. 0 4 * * * for 4:00 AM daily.";
                         show-hint: false;
                         placeholder-text: "0 4 * * *";
+                        error-text: AppState.safety-cron-error;
                         text <=> AppState.gcp-daily-stop-cron;
                         edited => {
                             AppState.safety-dirty = true;
@@ -389,6 +371,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "5-field cron schedule (minute hour day month weekday), e.g. 0 4 * * * for 4:00 AM daily.";
                         show-hint: false;
                         placeholder-text: "0 4 * * *";
+                        error-text: AppState.safety-cron-error;
                         text <=> AppState.aws-daily-stop-cron;
                         edited => {
                             AppState.safety-dirty = true;
@@ -403,6 +386,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "IANA timezone identifier used for the daily stop cron schedule.";
                         show-hint: false;
                         placeholder-text: "Asia/Kuala_Lumpur";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.gcp-timezone;
                         edited => {
                             AppState.safety-dirty = true;
@@ -416,6 +400,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "IANA timezone identifier used for the daily stop cron schedule.";
                         show-hint: false;
                         placeholder-text: "Asia/Kuala_Lumpur";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.aws-timezone;
                         edited => {
                             AppState.safety-dirty = true;

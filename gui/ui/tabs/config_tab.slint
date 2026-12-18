@@ -345,31 +345,24 @@ export component ConfigTab inherits VerticalLayout {
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     placeholder-text: "192.168.1.50 or my-pc.ts.net";
+                    error-text: AppState.own-host-error;
                     text <=> AppState.own-host;
-                    edited => { AppState.own-dirty = true; }
-                }
-                VerticalLayout {
-                    spacing: 4px;
-
-                    LabeledLineEdit {
-                        label: "Wake-on-LAN MAC";
-                        hint: "Optional Ethernet MAC address to wake a sleeping PC on the same local network (e.g. AA:BB:CC:DD:EE:FF).";
-                        label-width: 220px;
-                        label-color: Theme.text-primary;
-                        placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
-                        text <=> AppState.own-mac;
-                        edited => {
-                            AppState.own-dirty = true;
-                            AppLogic.validate-own-mac();
-                        }
+                    edited => {
+                        AppState.own-dirty = true;
+                        AppLogic.validate-form-fields();
                     }
-
-                    if AppState.own-mac-error != "" : Text {
-                        text: AppState.own-mac-error;
-                        color: Theme.accent-red;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                        wrap: word-wrap;
+                }
+                LabeledLineEdit {
+                    label: "Wake-on-LAN MAC";
+                    hint: "Optional Ethernet MAC address to wake a sleeping PC on the same local network (e.g. AA:BB:CC:DD:EE:FF).";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
+                    error-text: AppState.own-mac-error;
+                    text <=> AppState.own-mac;
+                    edited => {
+                        AppState.own-dirty = true;
+                        AppLogic.validate-form-fields();
                     }
                 }
             }
@@ -419,8 +412,12 @@ export component ConfigTab inherits VerticalLayout {
                     label-color: Theme.text-primary;
                     placeholder-text: "tskey-auth-...";
                     input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
+                    error-text: AppState.tailscale-auth-key-error;
                     text <=> AppState.tailscale-auth-key;
-                    edited => { AppState.streaming-dirty = true; }
+                    edited => {
+                        AppState.streaming-dirty = true;
+                        AppLogic.validate-form-fields();
+                    }
 
                     ActionButton {
                         text: AppState.show-tailscale-key ? "Hide" : "Show";
@@ -507,8 +504,13 @@ export component ConfigTab inherits VerticalLayout {
                         label-color: Theme.text-primary;
                         input-width: 180px;
                         placeholder-text: "e.g. 1920x1200";
+                        error-text: AppState.game-res-error;
                         text <=> AppState.game-res;
-                        edited => { AppState.streaming-dirty = true; AppLogic.update-display-preview(); }
+                        edited => {
+                            AppState.streaming-dirty = true;
+                            AppLogic.validate-form-fields();
+                            AppLogic.update-display-preview();
+                        }
                     }
                 }
                 LabeledComboBox {
@@ -547,8 +549,13 @@ export component ConfigTab inherits VerticalLayout {
                         label-color: Theme.text-primary;
                         input-width: 140px;
                         placeholder-text: "e.g. 75";
+                        error-text: AppState.game-fps-error;
                         text <=> AppState.game-fps;
-                        edited => { AppState.streaming-dirty = true; AppLogic.update-display-preview(); }
+                        edited => {
+                            AppState.streaming-dirty = true;
+                            AppLogic.validate-form-fields();
+                            AppLogic.update-display-preview();
+                        }
                     }
                 }
                 // Inline display detection & launch target summary strip
@@ -647,15 +654,18 @@ export component ConfigTab inherits VerticalLayout {
                         label-color: Theme.text-primary;
                         input-width: 140px;
                         placeholder-text: "kbps (e.g. 25000)";
+                        error-text: AppState.game-bitrate-kbps-error;
                         text <=> AppState.game-bitrate-kbps;
-                        edited => { AppState.streaming-dirty = true; }
-
-                        Text {
-                            text: AppState.game-bitrate-mbps-label;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            vertical-alignment: center;
+                        edited => {
+                            AppState.streaming-dirty = true;
+                            AppLogic.validate-form-fields();
                         }
+                    }
+                    if AppState.game-bitrate-index == 9 : Text {
+                        text: AppState.game-bitrate-mbps-label;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
                     }
                 }
                 LabeledComboBox {
@@ -1122,7 +1132,7 @@ export component ConfigSaveBar inherits Rectangle {
             ActionButton {
                 text: "Save Changes";
                 variant: "primary";
-                enabled: !AppState.saving-config && !(AppState.active-tab == 3 && AppState.safety-has-errors);
+                enabled: !AppState.saving-config && !AppState.has-form-errors && !(AppState.active-tab == 3 && AppState.safety-has-errors);
                 loading: AppState.saving-config;
                 loading-text: "Saving...";
                 clicked => { AppLogic.save-all-settings(); }

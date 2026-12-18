@@ -1,4 +1,4 @@
-import { ScrollView, CheckBox, LineEdit } from "std-widgets.slint";
+import { ScrollView, LineEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
     AppState,
@@ -13,7 +13,7 @@ import {
     ResourceRow,
     BootstrapStageRow,
 } from "types.slint";
-import { ActionButton, CalloutBanner, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
+import { ActionButton, CalloutBanner, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast, ConfirmActionModal } from "components.slint";
 import { HomeTab } from "tabs/home_tab.slint";
 import { SetupTab } from "tabs/setup_tab.slint";
 import { MachineTab } from "tabs/machine_tab.slint";
@@ -166,7 +166,7 @@ component UnsavedChangesModal inherits Rectangle {
                             save-btn := ActionButton {
                                 text: "Save Changes";
                                 variant: "primary";
-                                enabled: !AppState.saving-config;
+                                enabled: !AppState.saving-config && !AppState.has-form-errors;
                                 loading: AppState.saving-config;
                                 loading-text: "Saving...";
                                 clicked => { root.save(); }
@@ -295,7 +295,7 @@ export component AppWindow inherits Window {
     out property <length> logs-visible-height: root.logs-visible-height-state;
     out property <length> logs-viewport-height: root.logs-viewport-height-state;
     out property <bool> logs-list-has-focus: root.logs-list-has-focus-state;
-    function restore-focus-after-unsaved-modal() {
+    function restore-focus-to-active-nav() {
         if (AppState.active-tab == 0) {
             nav-home.focus-nav();
         } else if (AppState.active-tab == 1) {
@@ -329,7 +329,7 @@ export component AppWindow inherits Window {
         key-pressed(event) => {
             if (event.text == Key.Escape
                 && AppState.toast-visible
-                && !AppState.confirm-destroy-open
+                && !AppState.confirm-action-open
                 && !AppState.unsaved-modal-open) {
                 AppLogic.dismiss-toast();
                 return accept;
@@ -763,7 +763,7 @@ export component AppWindow inherits Window {
                 ok: AppState.toast-ok;
                 dismiss => {
                     if (self.has-dismiss-focus) {
-                        root.restore-focus-after-unsaved-modal();
+                        root.restore-focus-to-active-nav();
                     }
                     AppLogic.dismiss-toast();
                 }
@@ -776,227 +776,33 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Confirm Destroy Cloud VM Modal Overlay (compact centered dialog with focus trap & Escape close)
-    if AppState.confirm-destroy-open : confirm-destroy-scope := FocusScope {
-        x: 0;
-        y: 0;
-        width: 100%;
-        height: 100%;
-        focus-on-click: false;
-        focus-on-tab-navigation: false;
-
-        init => {
-            confirm-destroy-cancel.focus-button();
+    // Reusable Confirm Cloud Action Modal Overlay (Start & Play, Create/Start, Stop, Save Image, Delete, Snapshot)
+    if AppState.confirm-action-open : ConfirmActionModal {
+        title: AppState.confirm-action-title;
+        target-header: AppState.confirm-action-target-header;
+        target-name: AppState.confirm-action-target-name;
+        target-source: AppState.confirm-action-target-source;
+        target-is-selected: AppState.confirm-action-target-is-selected;
+        target-location-label: AppState.confirm-action-target-location-label;
+        target-location: AppState.confirm-action-target-location;
+        target-rate-label: AppState.confirm-action-target-rate-label;
+        target-rate: AppState.confirm-action-target-rate;
+        target-instance-id: AppState.confirm-action-target-instance-id;
+        impact: AppState.confirm-action-impact;
+        impact-checked: AppState.confirm-action-impact-checked;
+        confirm-label: AppState.confirm-action-confirm-label;
+        confirm-label-checked: AppState.confirm-action-confirm-label-checked;
+        confirm-variant: AppState.confirm-action-variant;
+        show-checkbox: AppState.confirm-action-show-checkbox;
+        checkbox-label: AppState.confirm-action-checkbox-label;
+        checkbox-checked <=> AppState.confirm-action-checkbox-checked;
+        cancel => {
+            AppLogic.confirm-action-cancel();
+            root.restore-focus-to-active-nav();
         }
-
-        capture-key-pressed(event) => {
-            if (event.text == Key.Escape) {
-                AppState.confirm-destroy-open = false;
-                AppState.destroy-include-resources = false;
-                nav-home.focus-nav();
-                return accept;
-            }
-            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
-                if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
-                    if (confirm-destroy-cancel.has-focus) {
-                        confirm-destroy-checkbox.focus();
-                    } else if (confirm-destroy-confirm.has-focus) {
-                        confirm-destroy-cancel.focus-button();
-                    } else if (confirm-destroy-confirm.enabled) {
-                        confirm-destroy-confirm.focus-button();
-                    } else {
-                        confirm-destroy-cancel.focus-button();
-                    }
-                    return accept;
-                }
-                if (event.text == Key.Tab) {
-                    if (confirm-destroy-cancel.has-focus) {
-                        if (confirm-destroy-confirm.enabled) {
-                            confirm-destroy-confirm.focus-button();
-                        } else {
-                            confirm-destroy-checkbox.focus();
-                        }
-                    } else if (confirm-destroy-confirm.has-focus) {
-                        confirm-destroy-checkbox.focus();
-                    } else {
-                        confirm-destroy-cancel.focus-button();
-                    }
-                    return accept;
-                }
-            }
-            return reject;
-        }
-
-        Rectangle {
-            width: 100%;
-            height: 100%;
-            background: #000000aa;
-
-            TouchArea { } // swallow background clicks
-
-            VerticalLayout {
-                alignment: center;
-
-                HorizontalLayout {
-                    alignment: center;
-
-                    Rectangle {
-                        width: 490px;
-                        vertical-stretch: 0;
-                        background: Theme.bg-card;
-                        border-color: Theme.accent-red;
-                        border-width: 1px;
-                        border-radius: Theme.radius-lg;
-
-                        VerticalLayout {
-                            padding: Theme.space-xl;
-                            spacing: Theme.space-md;
-                            alignment: start;
-
-                            SectionHeading {
-                                text: "Confirm Delete Cloud VM";
-                                level: 2;
-                            }
-
-                            // Target VM Identity Summary
-                            Rectangle {
-                                background: Theme.bg-input;
-                                border-color: Theme.accent-red;
-                                border-width: 1px;
-                                border-radius: Theme.radius-sm;
-                                vertical-stretch: 0;
-
-                                VerticalLayout {
-                                    padding: 10px;
-                                    spacing: 4px;
-
-                                    Text {
-                                        text: "TARGET VM TO DELETE";
-                                        color: Theme.accent-red;
-                                        font-size: Theme.font-xs;
-                                        font-weight: 700;
-                                        letter-spacing: 0.6px;
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: Theme.space-sm;
-                                        Text {
-                                            text: "Name:";
-                                            color: Theme.text-muted;
-                                            font-size: Theme.font-xs;
-                                            font-weight: 600;
-                                        }
-                                        Text {
-                                            text: AppState.active-target-name != "" ? AppState.active-target-name : "—";
-                                            color: Theme.text-primary;
-                                            font-size: Theme.font-sm;
-                                            font-weight: 700;
-                                            horizontal-stretch: 1;
-                                            overflow: elide;
-                                        }
-                                        if AppState.active-target-source != "" : Text {
-                                            text: AppState.active-target-source;
-                                            color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.text-muted;
-                                            font-size: Theme.font-xs;
-                                            font-weight: 600;
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: Theme.space-sm;
-                                        Text {
-                                            text: AppState.provider-index == 0 ? "Zone:" : "Region:";
-                                            color: Theme.text-muted;
-                                            font-size: Theme.font-xs;
-                                            font-weight: 600;
-                                        }
-                                        Text {
-                                            text: AppState.active-target-location != "" ? AppState.active-target-location : AppState.vm-location;
-                                            color: Theme.text-secondary;
-                                            font-size: Theme.font-xs;
-                                            font-weight: 600;
-                                            horizontal-stretch: 1;
-                                            overflow: elide;
-                                        }
-                                    }
-
-                                    if AppState.provider-index == 1 || AppState.active-target-instance-id != "" : HorizontalLayout {
-                                        spacing: Theme.space-sm;
-                                        Text {
-                                            text: "Instance ID:";
-                                            color: Theme.text-muted;
-                                            font-size: Theme.font-xs;
-                                            font-weight: 600;
-                                        }
-                                        Text {
-                                            text: AppState.active-target-instance-id != "" ? AppState.active-target-instance-id : "—";
-                                            color: Theme.text-secondary;
-                                            font-size: Theme.font-xs;
-                                            font-family: "Consolas";
-                                            horizontal-stretch: 1;
-                                            overflow: elide;
-                                        }
-                                    }
-                                }
-                            }
-
-                            Text {
-                                text: AppState.destroy-include-resources
-                                    ? (AppState.provider-index == 0
-                                        ? "This permanently deletes your \{AppState.provider-short} cloud VM AND related CloudRig resources (persistent games disk and daily stop schedule). Global snapshots are kept. This cannot be undone."
-                                        : "This permanently deletes your \{AppState.provider-short} cloud VM AND detached CloudRig EBS volumes and related resources. This cannot be undone.")
-                                    : "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below (global snapshots are always kept).";
-                                color: Theme.text-secondary;
-                                font-size: Theme.font-body;
-                                wrap: word-wrap;
-                            }
-
-                            Rectangle {
-                                background: Theme.bg-input;
-                                border-color: AppState.destroy-include-resources ? Theme.accent-red : Theme.border-subtle;
-                                border-width: 1px;
-                                border-radius: Theme.radius-sm;
-                                vertical-stretch: 0;
-
-                                HorizontalLayout {
-                                    padding: 10px;
-                                    confirm-destroy-checkbox := CheckBox {
-                                        text: AppState.provider-index == 0
-                                            ? "Include disks and related resources (games disk, daily schedule; keeps snapshots)"
-                                            : "Include detached CloudRig EBS volumes and related resources";
-                                        checked <=> AppState.destroy-include-resources;
-                                    }
-                                }
-                            }
-
-                            HorizontalLayout {
-                                spacing: Theme.space-sm;
-                                alignment: end;
-
-                                confirm-destroy-cancel := ActionButton {
-                                    text: "Cancel";
-                                    clicked => {
-                                        AppState.confirm-destroy-open = false;
-                                        AppState.destroy-include-resources = false;
-                                        nav-home.focus-nav();
-                                    }
-                                }
-                                confirm-destroy-confirm := ActionButton {
-                                    text: AppState.destroy-include-resources ? "Yes, Delete VM & Resources" : "Yes, Delete VM";
-                                    variant: "danger";
-                                    enabled: !AppState.busy-or-saving;
-                                    clicked => {
-                                        AppState.confirm-destroy-open = false;
-                                        AppLogic.confirm-destroy-box(AppState.destroy-include-resources);
-                                        AppState.destroy-include-resources = false;
-                                        nav-home.focus-nav();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        confirm => {
+            AppLogic.confirm-action-confirm();
+            root.restore-focus-to-active-nav();
         }
     }
 
@@ -1016,7 +822,7 @@ export component AppWindow inherits Window {
         capture-key-pressed(event) => {
             if (event.text == Key.Escape) {
                 AppLogic.cancel-storage-modal();
-                root.restore-focus-after-unsaved-modal();
+                root.restore-focus-to-active-nav();
                 return accept;
             }
             if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
@@ -1151,7 +957,7 @@ export component AppWindow inherits Window {
                                     accepted => {
                                         if (AppState.storage-modal-error == "" && !AppState.vm-action-busy && AppState.backend-ok) {
                                             AppLogic.confirm-storage-modal();
-                                            root.restore-focus-after-unsaved-modal();
+                                            root.restore-focus-to-active-nav();
                                         }
                                     }
                                 }
@@ -1180,7 +986,7 @@ export component AppWindow inherits Window {
                                     text: "Cancel";
                                     clicked => {
                                         AppLogic.cancel-storage-modal();
-                                        root.restore-focus-after-unsaved-modal();
+                                        root.restore-focus-to-active-nav();
                                     }
                                 }
                                 storage-resize-confirm := ActionButton {
@@ -1189,7 +995,7 @@ export component AppWindow inherits Window {
                                     enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.storage-modal-error == "";
                                     clicked => {
                                         AppLogic.confirm-storage-modal();
-                                        root.restore-focus-after-unsaved-modal();
+                                        root.restore-focus-to-active-nav();
                                     }
                                 }
                             }
@@ -1216,7 +1022,7 @@ export component AppWindow inherits Window {
         capture-key-pressed(event) => {
             if (event.text == Key.Escape) {
                 AppLogic.cancel-storage-modal();
-                root.restore-focus-after-unsaved-modal();
+                root.restore-focus-to-active-nav();
                 return accept;
             }
             if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
@@ -1339,7 +1145,7 @@ export component AppWindow inherits Window {
                                     text: "Cancel";
                                     clicked => {
                                         AppLogic.cancel-storage-modal();
-                                        root.restore-focus-after-unsaved-modal();
+                                        root.restore-focus-to-active-nav();
                                     }
                                 }
                                 storage-confirm-submit := ActionButton {
@@ -1350,7 +1156,7 @@ export component AppWindow inherits Window {
                                     enabled: !AppState.vm-action-busy && AppState.backend-ok;
                                     clicked => {
                                         AppLogic.confirm-storage-modal();
-                                        root.restore-focus-after-unsaved-modal();
+                                        root.restore-focus-to-active-nav();
                                     }
                                 }
                             }
@@ -1365,15 +1171,15 @@ export component AppWindow inherits Window {
     if AppState.unsaved-modal-open : UnsavedChangesModal {
         cancel => {
             AppLogic.unsaved-modal-cancel();
-            root.restore-focus-after-unsaved-modal();
+            root.restore-focus-to-active-nav();
         }
         discard => {
             AppLogic.unsaved-modal-discard();
-            root.restore-focus-after-unsaved-modal();
+            root.restore-focus-to-active-nav();
         }
         save => {
             AppLogic.unsaved-modal-save();
-            root.restore-focus-after-unsaved-modal();
+            root.restore-focus-to-active-nav();
         }
     }
 
@@ -1381,7 +1187,7 @@ export component AppWindow inherits Window {
     if AppState.close-session-modal-open : CloseSessionModal {
         keep-open => {
             AppLogic.cancel-close-with-session();
-            root.restore-focus-after-unsaved-modal();
+            root.restore-focus-to-active-nav();
         }
         close-anyway => {
             AppLogic.confirm-close-with-session();

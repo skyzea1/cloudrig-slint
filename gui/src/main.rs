@@ -122,8 +122,25 @@ mod a11y_tests {
             }
             {
                 let destroyed_with_resources = destroyed_with_resources.clone();
-                logic.on_confirm_destroy_box(move |include_res| {
-                    *destroyed_with_resources.borrow_mut() = Some(include_res);
+                let ui_weak = ui.as_weak();
+                logic.on_confirm_action_confirm(move || {
+                    if let Some(w) = ui_weak.upgrade() {
+                        let s = w.global::<AppState>();
+                        let include_res = s.get_confirm_action_checkbox_checked();
+                        s.set_confirm_action_open(false);
+                        s.set_confirm_action_checkbox_checked(false);
+                        *destroyed_with_resources.borrow_mut() = Some(include_res);
+                    }
+                });
+            }
+            {
+                let ui_weak = ui.as_weak();
+                logic.on_confirm_action_cancel(move || {
+                    if let Some(w) = ui_weak.upgrade() {
+                        let s = w.global::<AppState>();
+                        s.set_confirm_action_open(false);
+                        s.set_confirm_action_checkbox_checked(false);
+                    }
                 });
             }
 
@@ -229,25 +246,30 @@ mod a11y_tests {
                 "Toast dismiss ActionButton should be reachable and activatable via keyboard"
             );
 
-            // 4. Confirm Delete Cloud VM modal FocusScope:
+            // 4. Confirm Action Modal (Delete Cloud VM with checkbox) FocusScope:
             //    initial focus on Cancel, Escape dismissal, Tab/Backtab trap, and Space activation.
-            state.set_confirm_destroy_open(true);
+            state.set_confirm_action_title("Confirm Delete Cloud VM".into());
+            state.set_confirm_action_confirm_label("Yes, Delete VM".into());
+            state.set_confirm_action_variant("danger".into());
+            state.set_confirm_action_show_checkbox(true);
+            state.set_confirm_action_checkbox_label("Include disks and related resources".into());
+            state.set_confirm_action_open(true);
             send_key(win, Key::Return);
             assert!(
-                !state.get_confirm_destroy_open() && destroyed_with_resources.borrow().is_none(),
+                !state.get_confirm_action_open() && destroyed_with_resources.borrow().is_none(),
                 "Initial focus on Cancel should close modal via Return without destroying VM"
             );
 
             // Reopen modal and dismiss via Escape
-            state.set_confirm_destroy_open(true);
+            state.set_confirm_action_open(true);
             send_key(win, Key::Escape);
             assert!(
-                !state.get_confirm_destroy_open() && destroyed_with_resources.borrow().is_none(),
-                "Escape should dismiss Confirm Delete Cloud VM modal without destroying VM"
+                !state.get_confirm_action_open() && destroyed_with_resources.borrow().is_none(),
+                "Escape should dismiss Confirm Action modal without destroying VM"
             );
 
             // Reopen modal and verify Tab/Backtab focus trap wraps across Cancel -> Yes, Delete VM -> CheckBox -> Cancel
-            state.set_confirm_destroy_open(true);
+            state.set_confirm_action_open(true);
             send_key(win, Key::Tab); // Cancel -> Yes, Delete VM
             send_key(win, Key::Tab); // Yes, Delete VM -> CheckBox
             send_key(win, Key::Tab); // CheckBox -> Cancel (wrapped inside modal)
@@ -257,11 +279,11 @@ mod a11y_tests {
             assert_eq!(
                 *destroyed_with_resources.borrow(),
                 Some(false),
-                "Danger ActionButton in destroy modal should activate via Space after Tab/Backtab trap traversal"
+                "Danger ActionButton in confirm modal should activate via Space after Tab/Backtab trap traversal"
             );
             assert!(
-                !state.get_confirm_destroy_open(),
-                "Confirming destroy should close modal"
+                !state.get_confirm_action_open(),
+                "Confirming action should close modal"
             );
 
             // 5. Storage Confirmation & Resize modal FocusScope:
@@ -445,11 +467,11 @@ mod a11y_tests {
             state.set_toast_ok(false);
             state.set_toast_visible(true);
             toast_dismissed.set(false);
-            state.set_confirm_destroy_open(true);
+            state.set_confirm_action_open(true);
 
             send_key(win, Key::Escape);
             assert!(
-                !state.get_confirm_destroy_open(),
+                !state.get_confirm_action_open(),
                 "First Escape should close confirm-destroy-scope modal"
             );
             assert!(
