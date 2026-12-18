@@ -1029,13 +1029,15 @@ export component ConfigSaveBar inherits Rectangle {
             ActionButton {
                 text: "Discard";
                 variant: "secondary";
-                enabled: !AppState.busy;
+                enabled: !AppState.saving-config;
                 clicked => { AppLogic.discard-unsaved-changes(); }
             }
             ActionButton {
                 text: "Save Changes";
                 variant: "primary";
-                enabled: !AppState.busy;
+                enabled: !AppState.saving-config && !(AppState.active-tab == 3 && AppState.safety-has-errors);
+                loading: AppState.saving-config;
+                loading-text: "Saving...";
                 clicked => { AppLogic.save-all-settings(); }
             }
         }

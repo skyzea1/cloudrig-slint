@@ -1329,6 +1329,60 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 	})
 }
 
+func TestBootstrapStatusLabel(t *testing.T) {
+	tests := []struct {
+		name   string
+		bs     *stream.BootstrapStatus
+		source string
+		want   string
+	}{
+		{
+			name:   "failed over SSH prints FAILED",
+			bs:     &stream.BootstrapStatus{Host: "100.64.0.10", Ready: false, Failed: true},
+			source: "",
+			want:   "FAILED",
+		},
+		{
+			name:   "failed takes precedence over ready",
+			bs:     &stream.BootstrapStatus{Host: "100.64.0.10", Ready: true, Failed: true},
+			source: "",
+			want:   "FAILED",
+		},
+		{
+			name:   "failed with console source includes source",
+			bs:     &stream.BootstrapStatus{Host: "i-123", Ready: false, Failed: true},
+			source: "AWS EC2 Console",
+			want:   "FAILED (AWS EC2 Console)",
+		},
+		{
+			name:   "ready prints READY",
+			bs:     &stream.BootstrapStatus{Host: "100.64.0.10", Ready: true, Failed: false},
+			source: "",
+			want:   "READY",
+		},
+		{
+			name:   "installing prints INSTALLING",
+			bs:     &stream.BootstrapStatus{Host: "100.64.0.10", Ready: false, Failed: false},
+			source: "",
+			want:   "INSTALLING",
+		},
+		{
+			name:   "installing with console source includes source",
+			bs:     &stream.BootstrapStatus{Host: "i-123", Ready: false, Failed: false},
+			source: "AWS EC2 Console",
+			want:   "INSTALLING (AWS EC2 Console)",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := bootstrapStatusLabel(tc.bs, tc.source); got != tc.want {
+				t.Fatalf("bootstrapStatusLabel(%+v, %q) = %q, want %q", tc.bs, tc.source, got, tc.want)
+			}
+		})
+	}
+}
+
 func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 	var sb strings.Builder
 	sb.Grow(1024 * 1024)

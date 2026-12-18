@@ -416,7 +416,7 @@ func TestPairSunshineTLSHandshakeTimeout(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected TLS handshake timeout error, got nil")
 	}
-	if !strings.Contains(strings.ToLower(err.Error()), "timeout") {
+	if !strings.Contains(strings.ToLower(err.Error()), "timeout") && !strings.Contains(strings.ToLower(err.Error()), "timed out") {
 		t.Fatalf("expected timeout error, got %v", err)
 	}
 	if elapsed > 2*time.Second {
@@ -469,28 +469,28 @@ func TestPairSunshineNoRetryOnAuthAndClientErrors(t *testing.T) {
 		wantSubstr string
 	}{
 		{
-			name:       "http 401 sunshine auth failure",
+			name:       "http 401 unauthorized",
 			statusCode: http.StatusUnauthorized,
 			body:       "Unauthorized",
-			wantSubstr: "sunshine authentication failed (HTTP 401)",
+			wantSubstr: "Sunshine authentication failed (HTTP 401)",
 		},
 		{
 			name:       "http 403 sunshine auth failure",
 			statusCode: http.StatusForbidden,
 			body:       "Forbidden",
-			wantSubstr: "sunshine authentication failed (HTTP 403)",
+			wantSubstr: "Sunshine authentication failed (HTTP 403)",
 		},
 		{
 			name:       "http 400 bad request",
 			statusCode: http.StatusBadRequest,
-			body:       "bad pin",
-			wantSubstr: "sunshine pairing failed (HTTP 400)",
+			body:       "invalid pin format",
+			wantSubstr: "Sunshine rejected PIN (HTTP 400)",
 		},
 		{
 			name:       "http 500 internal server error",
 			statusCode: http.StatusInternalServerError,
 			body:       "server crash",
-			wantSubstr: "sunshine pairing failed (HTTP 500)",
+			wantSubstr: "Sunshine returned a server error (HTTP 500)",
 		},
 		{
 			name:       "status false rejected pin",
@@ -999,21 +999,21 @@ func TestPairSunshineHTTPAndResponseErrors(t *testing.T) {
 			statusCode: http.StatusBadRequest,
 			body:       "invalid pin format",
 			wantErr:    true,
-			wantSubstr: "sunshine pairing failed (HTTP 400): invalid pin format",
+			wantSubstr: "Sunshine rejected PIN (HTTP 400)",
 		},
 		{
 			name:       "http 401 unauthorized",
 			statusCode: http.StatusUnauthorized,
 			body:       "Unauthorized",
 			wantErr:    true,
-			wantSubstr: "sunshine authentication failed (HTTP 401)",
+			wantSubstr: "Sunshine authentication failed (HTTP 401)",
 		},
 		{
 			name:       "http 500 internal server error",
 			statusCode: http.StatusInternalServerError,
 			body:       "server crash",
 			wantErr:    true,
-			wantSubstr: "sunshine pairing failed (HTTP 500): server crash",
+			wantSubstr: "Sunshine returned a server error (HTTP 500)",
 		},
 		{
 			name:       "status false payload",

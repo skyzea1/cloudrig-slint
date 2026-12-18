@@ -2,6 +2,26 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v1.0.4](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.4) — 2026-12-18
+
+### Wave 4A: GUI Lifecycle, Action-Scoped Probes, Unified Error Recovery, Session Runner & Spend Ledger (#138, #143, #147, #152, #155, #157, #159, #165, #173, #175, #177, #178, #179, #183, #184, #188, #190, #191, #202, #205, #221, #224, #229, #231)
+
+- **Action-Scoped Probes, Adaptive Polling & Deferred Saves (#138, #143, #147, #152, #155, #159, #165, #190, #191, #205, #221):**
+  - Scoped post-action background probes by `ActiveActionKind` (`DepInstall`, `CloudVmState`, `CloudInventory`, `LocalStream`) and replaced global `AppState.busy` with domain-scoped busy lanes (`vm-action-busy`, `cloud-sync-busy`, `saving-config`, `dep-installing`) plus inline button loading spinners (#152, #205).
+  - Replaced fixed-cadence polling with adaptive status polling (paused when idle/unconfigured, fast during transitions, steady when running) and added an in-flight overlap guard for bootstrap stage polling (#143, #183).
+  - Eliminated silent GUI config overwrites by deferring Layer 1/streaming preset saves into explicit dirty sections, enforcing FIFO serialized config save jobs with dirty-section reconciliation, and surfacing explicit unsaved-changes confirmation prompts across navigation and provider switches (#155, #159, #165, #190, #191).
+  - Added single-line log copy, incremental log model updates, lazy hidden Logs tab sync, bounded ring buffers, and coalesced event delivery with configurable toast auto-dismiss timeouts and hover-pause (#138, #147, #221).
+- **Setup Readiness & Profile-Aware Cloud Auth Detection (#173, #175, #178, #184):**
+  - Deferred initial cloud probes until `ConfigLoaded` restores `CLOUD_PROVIDER`, added profile-aware Windows-safe AWS shared INI credential detection (`AWS_PROFILE` / `AWS_SHARED_CREDENTIALS_FILE` / `AWS_CONFIG_FILE`), and unified GCP/AWS setup readiness computation (`setup-incomplete` and readiness source badges) (#173, #175, #178, #184).
+- **Unified NDJSON v7 Diagnostics & Global Error Recovery Banner (#157, #177, #188, #202, #229):**
+  - Upgraded the CLI/GUI NDJSON contract to `EventsVersion = 7` with typed diagnostic envelopes (`code`, `category`, `hint`, `recovery`, `detail`) in Go (`internal/diag`, `internal/output/classify.go`) and Rust (`StructuredError`, `ErrorRecovery`) (#202, #229).
+  - Hoisted a single global recovery `CalloutBanner` visible across all tabs with severity styling, diagnostic code badges, action-context-gated Spot stockout recovery (preserving existing-VM start hints vs. create stockout recovery), and seven one-click recovery dispatch paths (Spot retry/on-demand, Quota check, Cloud/Tools config navigation, Moonlight/winget retry, Boot timeout diagnostics, Sync Cloud) (#157, #177, #188, #229).
+  - Improved partial cloud discovery resilience so partial errors preserve discovered VMs/disks with an amber warning state instead of wiping inventory (#188).
+- **Phase-Aware Streaming Sessions, Cost Split & Local Spend Ledger (#179, #224, #231):**
+  - Introduced a phase-aware session runner (`SessionPhase::Booting` / `Streaming` / `Stopping`) that disarms the boot timeout once streaming starts, unlocks non-destructive controls during active streaming, tracks live session timers, and guards window close while streaming (#224).
+  - Split draft configuration cost estimation from live running VM hourly burn (including attached disk pricing and explicit `Create Box` / `Start Box` actions) (#179).
+  - Added local spend ledger tracking (`internal/ledger`), monthly spend budget caps with confirmation override modal and auto-stop enforcement, per-resource monthly storage burn breakdowns, and resilient FX currency fallback (`internal/fx`) (#231).
+
 ## [v1.0.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.3) — 2026-12-18
 
 ### Wave 3B: Multi-VM Targeting, Own PC, Pairing, Storage Controls & Bootstrap Observability (#136, #150, #162, #172, #181, #186, #187, #189, #206, #207, #208, #214, #218, #219, #220, #225, #234, #237)

@@ -523,12 +523,13 @@ func TestListDisksAggregatedAndFallbackParity(t *testing.T) {
 			InUse:  false,
 		},
 		{
-			Name:   "zeta-games",
-			Zone:   "us-central1-a",
-			SizeGB: "500",
-			Type:   "pd-ssd",
-			Status: "READY",
-			InUse:  true,
+			Name:       "zeta-games",
+			Zone:       "us-central1-a",
+			SizeGB:     "500",
+			Type:       "pd-ssd",
+			Status:     "READY",
+			InUse:      true,
+			AttachedTo: "rig-1",
 		},
 	}
 
@@ -1429,6 +1430,150 @@ func BenchmarkFetchRegionBillingRates(b *testing.B) {
 		b.ReportMetric(float64(reqCount.Load())/float64(b.N), "req/op")
 		b.ReportMetric(float64(payloadBytes.Load())/float64(b.N), "payload_bytes/op")
 	})
+}
+
+func TestVMInfoFromInstanceGPUCount(t *testing.T) {
+	t.Run("multi-gpu single entry", func(t *testing.T) {
+		var inst gceInstanceResp
+		raw := `{
+			"name": "rig-4x-t4",
+			"status": "RUNNING",
+			"machineType": "zones/us-central1-a/machineTypes/n1-standard-8",
+			"guestAccelerators": [
+				{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-tesla-t4", "acceleratorCount": 4}
+			],
+			"scheduling": {"provisioningModel": "SPOT"}
+		}`
+		if err := json.Unmarshal([]byte(raw), &inst); err != nil {
+			t.Fatalf("unmarshal instance: %v", err)
+		}
+		vm := vmInfoFromInstance(inst, "us-central1-a")
+		if vm.GPUType != "nvidia-tesla-t4" || vm.GPUCount != 4 || !vm.Spot {
+			t.Fatalf("unexpected VMInfo: %+v", vm)
+		}
+		b, err := json.Marshal(vm)
+		if err != nil {
+			t.Fatalf("marshal VMInfo: %v", err)
+		}
+		if !strings.Contains(string(b), `"gpu_count":4`) {
+			t.Fatalf("expected gpu_count:4 in JSON, got %s", string(b))
+		}
+	})
+
+	t.Run("sums positive accelerator counts and ignores non-positive entries", func(t *testing.T) {
+		var inst gceInstanceResp
+		raw := `{
+			"name": "rig-mixed",
+			"status": "RUNNING",
+			"machineType": "zones/us-central1-a/machineTypes/n1-standard-16",
+			"guestAccelerators": [
+				{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-tesla-v100", "acceleratorCount": 2},
+				{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-tesla-v100", "acceleratorCount": 0},
+				{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-tesla-v100", "acceleratorCount": -1},
+				{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-tesla-v100", "acceleratorCount": 2}
+			]
+		}`
+		if err := json.Unmarshal([]byte(raw), &inst); err != nil {
+			t.Fatalf("unmarshal instance: %v", err)
+		}
+		vm := vmInfoFromInstance(inst, "us-central1-a")
+		if vm.GPUType != "nvidia-tesla-v100" || vm.GPUCount != 4 {
+			t.Fatalf("expected nvidia-tesla-v100 x4, got %+v", vm)
+		}
+	})
+
+	t.Run("no accelerators omits gpu_count in JSON", func(t *testing.T) {
+		var inst gceInstanceResp
+		raw := `{
+			"name": "rig-cpu",
+			"status": "TERMINATED",
+			"machineType": "zones/us-central1-a/machineTypes/n1-standard-4"
+		}`
+		if err := json.Unmarshal([]byte(raw), &inst); err != nil {
+			t.Fatalf("unmarshal instance: %v", err)
+		}
+		vm := vmInfoFromInstance(inst, "us-central1-a")
+		if vm.GPUType != "" || vm.GPUCount != 0 {
+			t.Fatalf("expected no GPU, got %+v", vm)
+		}
+		b, err := json.Marshal(vm)
+		if err != nil {
+			t.Fatalf("marshal VMInfo: %v", err)
+		}
+		if strings.Contains(string(b), "gpu_count") {
+			t.Fatalf("expected gpu_count omitted when 0, got %s", string(b))
+		}
+	})
+}
+
+func TestDiscoverInvalidCredentialsReturnsFailedSyncStatus(t *testing.T) {
+	badCreds := filepath.Join(t.TempDir(), "bad-sa.json")
+	if err := os.WriteFile(badCreds, []byte(`{"type":"service_account","project_id":"demo-proj","private_key":"not-a-pem"}`), 0o600); err != nil {
+		t.Fatalf("write bad creds: %v", err)
+	}
+
+	env := &config.Env{
+		Values: map[string]string{
+			"GCP_CREDENTIALS_FILE": badCreds,
+			"GCP_PROJECT":          "demo-proj",
+		},
+	}
+
+	res := Discover(context.Background(), env)
+	if res.SyncStatus != "failed" {
+		t.Fatalf("SyncStatus = %q, want %q", res.SyncStatus, "failed")
+	}
+	if res.FatalError == "" {
+		t.Fatalf("expected FatalError to be populated for invalid credentials")
+	}
+	if len(res.Warnings) == 0 {
+		t.Fatalf("expected Warnings to contain token error")
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal(DiscoveryResult): %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded["sync_status"] != "failed" {
+		t.Fatalf("JSON sync_status = %v, want %q", decoded["sync_status"], "failed")
+	}
+	if decoded["fatal_error"] == nil || decoded["fatal_error"] == "" {
+		t.Fatalf("JSON fatal_error missing or empty: %s", raw)
+	}
+}
+
+func TestDiskInfoFromRespPopulatesAttachedTo(t *testing.T) {
+	attached := diskInfoFromResp(gceDiskResp{
+		Name:   "cloudrig-box",
+		SizeGb: "100",
+		Status: "READY",
+		Type:   "https://www.googleapis.com/compute/v1/projects/p/zones/asia-southeast1-b/diskTypes/pd-balanced",
+		Users:  []string{"https://www.googleapis.com/compute/v1/projects/p/zones/asia-southeast1-b/instances/cloudrig-box"},
+	}, "asia-southeast1-b")
+	if !attached.InUse || attached.AttachedTo != "cloudrig-box" {
+		t.Fatalf("attached DiskInfo = %+v, want InUse=true AttachedTo=cloudrig-box", attached)
+	}
+
+	unattached := diskInfoFromResp(gceDiskResp{
+		Name:   "cloudrig-box-games",
+		SizeGb: "200",
+		Status: "READY",
+		Type:   "https://www.googleapis.com/compute/v1/projects/p/zones/asia-southeast1-b/diskTypes/pd-ssd",
+	}, "asia-southeast1-b")
+	if unattached.InUse || unattached.AttachedTo != "" {
+		t.Fatalf("unattached DiskInfo = %+v, want InUse=false AttachedTo empty", unattached)
+	}
+
+	raw, err := json.Marshal(unattached)
+	if err != nil {
+		t.Fatalf("json.Marshal(unattached) failed: %v", err)
+	}
+	if strings.Contains(string(raw), "attached_to") {
+		t.Fatalf("expected attached_to to be omitted when empty, got %s", string(raw))
+	}
 }
 
 type discoverMockOptions struct {
