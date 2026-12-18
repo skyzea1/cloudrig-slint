@@ -3,6 +3,7 @@ import { AppState, AppLogic } from "../types.slint";
 import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, CalloutBanner, LiveStatusText, LabeledLineEdit } from "../components.slint";
 
 export component SetupTab inherits VerticalLayout {
+    in property <bool> compact: false;
     spacing: Theme.space-md;
     alignment: start;
 
@@ -233,7 +234,7 @@ export component SetupTab inherits VerticalLayout {
                     font-size: Theme.font-xs;
                     horizontal-stretch: 1;
                     vertical-alignment: center;
-                    overflow: elide;
+                    wrap: word-wrap;
                 }
                 HorizontalLayout {
                     width: 130px;
@@ -318,7 +319,7 @@ export component SetupTab inherits VerticalLayout {
                     color: AppState.gcp-credentials-error != "" ? Theme.accent-red : Theme.text-muted;
                     font-size: Theme.font-xs;
                     vertical-alignment: center;
-                    overflow: elide;
+                    wrap: word-wrap;
                     horizontal-stretch: 1;
                 }
             }

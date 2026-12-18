@@ -1398,6 +1398,16 @@ impl AppController {
             });
         }
 
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_set_text_scale(move |scale| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().set_text_scale(&ui, scale);
+                }
+            });
+        }
+
         // Home actions
         {
             let weak = ui.as_weak();
@@ -7345,6 +7355,25 @@ impl AppController {
         );
     }
 
+    fn set_text_scale(&mut self, ui: &AppWindow, scale: f32) {
+        let normalized = settings::normalize_text_scale(scale);
+        let idx = settings::text_scale_index_from_scale(normalized);
+        let state = ui.global::<AppState>();
+        state.set_text_scale(normalized);
+        state.set_text_scale_index(idx);
+        let val = settings::format_text_scale(normalized);
+        self.config.insert("UI_TEXT_SCALE".into(), val.clone());
+        let pct = (normalized * 100.0).round() as i32;
+        self.push_ui_log(ui, "ui", format!("Interface text size set to {pct}%."));
+        self.save_entries(
+            ui,
+            "display",
+            "Display Settings",
+            vec![("UI_TEXT_SCALE".into(), val)],
+            false,
+        );
+    }
+
     fn save_entries(
         &mut self,
         ui: &AppWindow,
@@ -7948,6 +7977,7 @@ impl AppController {
             safety: Self::safety_settings_from_state(&state),
             github_token: clean_gh,
             ui_toast_timeout_sec: self.toast_timer.timeout_secs().to_string(),
+            ui_text_scale: settings::format_text_scale(state.get_text_scale()),
         };
         let entries = settings::serialize_all_settings(&all);
         if self.backend_ok && !entries.is_empty() {
@@ -8093,6 +8123,9 @@ impl AppController {
         }
         let toast_secs = parse_toast_timeout_secs(&get("UI_TOAST_TIMEOUT_SEC", "4"));
         state.set_toast_timeout_index(toast_timeout_index_from_secs(toast_secs));
+        let text_scale = settings::parse_text_scale(&get("UI_TEXT_SCALE", "1.0"));
+        state.set_text_scale(text_scale);
+        state.set_text_scale_index(settings::text_scale_index_from_scale(text_scale));
     }
 
     fn fx_rate(&self) -> f64 {

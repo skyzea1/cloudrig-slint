@@ -4,13 +4,15 @@ import { AppState, AppLogic } from "../types.slint";
 import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, SaveStateBadge, ActionButton, SegmentedBar, SegmentedOption, ProgressBar, LiveStatusText, LabeledComboBox, LabeledLineEdit, CalloutBanner } from "../components.slint";
 
 export component ConfigTab inherits VerticalLayout {
+    in property <bool> compact: false;
     spacing: Theme.space-md;
     alignment: start;
 
-    // Sub-section segmented bar (fixed height so it never stretches vertically)
+    // Sub-section segmented bar
     HorizontalLayout {
         alignment: space-between;
-        height: 40px;
+        min-height: 40px;
+        spacing: Theme.space-sm;
 
         SegmentedBar {
             surface: Theme.bg-card;
@@ -32,7 +34,8 @@ export component ConfigTab inherits VerticalLayout {
             color: Theme.text-muted;
             font-size: Theme.font-xs;
             vertical-alignment: center;
-            overflow: elide;
+            horizontal-stretch: 1;
+            wrap: word-wrap;
         }
     }
 
@@ -753,11 +756,23 @@ export component ConfigTab inherits VerticalLayout {
             LabeledComboBox {
                 label: "Success Toast Auto-Dismiss";
                 hint: "Hovering or focusing a toast pauses the countdown. Choose Off to require manual dismissal.";
-                label-width: 220px;
+                stacked: root.compact;
+                label-width: root.compact ? 0px : 220px;
                 label-color: Theme.text-primary;
                 model: ["4 seconds (Default)", "10 seconds", "20 seconds", "Off (Manual dismiss)"];
                 current-index <=> AppState.toast-timeout-index;
                 selected => { AppLogic.select-toast-timeout(AppState.toast-timeout-index); }
+            }
+
+            LabeledComboBox {
+                label: "Text Size Scale";
+                hint: "Scale all interface typography from 100% up to 200% in 25% steps without changing OS display scaling.";
+                stacked: root.compact;
+                label-width: root.compact ? 0px : 220px;
+                label-color: Theme.text-primary;
+                model: ["100% (Default)", "125%", "150%", "175%", "200%"];
+                current-index <=> AppState.text-scale-index;
+                selected => { AppLogic.set-text-scale(1.0 + AppState.text-scale-index * 0.25); }
             }
         }
     }
@@ -1001,7 +1016,7 @@ export component ConfigTab inherits VerticalLayout {
                         font-size: Theme.font-xs;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;
                     }
                     HorizontalLayout {
                         width: 130px;
@@ -1027,7 +1042,7 @@ export component ConfigTab inherits VerticalLayout {
 
 // Sticky bottom Save / Discard bar for ConfigTab (mounted pinned below ScrollView in AppWindow)
 export component ConfigSaveBar inherits Rectangle {
-    height: 58px;
+    min-height: 58px;
     vertical-stretch: 0;
     background: Theme.bg-sidebar;
     border-color: Theme.accent-amber;
@@ -1047,6 +1062,7 @@ export component ConfigSaveBar inherits Rectangle {
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: start;
+            horizontal-stretch: 1;
 
             StatusPill {
                 text: "● Unsaved Changes";
@@ -1058,9 +1074,9 @@ export component ConfigSaveBar inherits Rectangle {
                 text: "You have unsaved configuration edits in \{AppState.env-path}.";
                 text-color: Theme.text-secondary;
                 font-size: Theme.font-sm;
-                wrap: no-wrap;
                 vertical-alignment: center;
-                overflow: elide;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
                 live-region: AccessibleLiveness.polite;
             }
         }

@@ -14,6 +14,7 @@ export component SectionHeading inherits Text {
     font-size: root.level <= 2 ? Theme.font-title : Theme.font-subhead;
     font-weight: root.level == 1 ? 800 : 700;
     vertical-alignment: center;
+    wrap: word-wrap;
 
     accessible-role: text;
     accessible-label: root.text;
@@ -117,7 +118,7 @@ export component StatusPill inherits Rectangle {
     in property <color> bg: Theme.accent-sky-soft;
     in property <AccessibleLiveness> live-region: AccessibleLiveness.off;
 
-    height: 24px;
+    min-height: 24px;
     vertical-stretch: 0;
     background: root.bg;
     border-color: root.accent;
@@ -164,7 +165,7 @@ export component TargetBadge inherits Rectangle {
     in property <string> text;
     in property <bool> selected: false;
 
-    height: 24px;
+    min-height: 24px;
     vertical-stretch: 0;
     background: root.selected ? Theme.accent-sky-soft : Theme.bg-input;
     border-color: root.selected ? Theme.accent-sky : Theme.border-strong;
@@ -184,7 +185,7 @@ export component TargetBadge inherits Rectangle {
             font-size: Theme.font-xs;
             font-weight: 600;
             vertical-alignment: center;
-            overflow: elide;
+            wrap: word-wrap;
         }
     }
 }
@@ -290,7 +291,7 @@ export component ActionButton inherits Rectangle {
         : root.base-bg;
     border-color: root.loading ? root.border-col : (!root.enabled ? Theme.border-subtle : root.border-col);
     border-width: root.variant == "ghost" ? 0px : 1px;
-    height: root.compact ? 32px : 36px;
+    min-height: root.compact ? 32px : 36px;
     vertical-stretch: 0;
     border-radius: Theme.radius-sm;
     opacity: root.loading ? 0.92 : (root.enabled ? 1.0 : 0.48);
@@ -368,7 +369,7 @@ export component SegmentedOption inherits Rectangle {
         }
     }
 
-    height: 30px;
+    min-height: 30px;
     vertical-stretch: 0;
     background: root.active ? Theme.accent-sky-soft : (root.enabled && ta.has-hover ? Theme.bg-hover : transparent);
     border-color: root.active ? Theme.accent-sky : transparent;
@@ -446,35 +447,44 @@ export component NavItem inherits Rectangle {
     in property <string> badge: "";
     in property <bool> badge-warn: false;
     in property <bool> active: false;
+    in property <bool> enabled: true;
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
 
     forward-focus: fs;
 
     public function focus-nav() {
-        fs.focus();
+        if (root.enabled) {
+            fs.focus();
+        }
     }
 
     accessible-role: tab;
     accessible-label: root.label;
     accessible-description: root.badge;
+    accessible-enabled: root.enabled;
     accessible-checked: root.active;
     accessible-item-selectable: true;
     accessible-item-selected: root.active;
-    accessible-action-default => { root.clicked(); }
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
-    height: 38px;
+    min-height: 38px;
     vertical-stretch: 0;
     border-radius: Theme.radius-sm;
-    background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
+    background: root.active ? Theme.accent-sky-soft : (root.enabled && ta.has-hover ? Theme.bg-hover : transparent);
 
     animate background { duration: 150ms; easing: ease-out; }
 
     fs := FocusScope {
         x: 0px;
         width: 0px;
+        enabled: root.enabled;
         key-pressed(event) => {
-            if (event.text == Key.Return || event.text == Key.Space) {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
                 root.clicked();
                 return accept;
             }
@@ -483,27 +493,36 @@ export component NavItem inherits Rectangle {
     }
 
     FocusRing {
-        active: fs.has-focus;
+        active: fs.has-focus && root.enabled;
         radius: root.border-radius;
     }
 
     ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
     }
 
     HorizontalLayout {
         padding-left: 0px;
         padding-right: Theme.space-md;
+        padding-top: Theme.space-xs;
+        padding-bottom: Theme.space-xs;
         spacing: Theme.space-sm;
 
         // Active accent bar on the left edge
-        Rectangle {
-            width: 3px;
-            height: 20px;
-            y: 9px;
-            border-radius: Theme.radius-xs;
-            background: root.active ? Theme.accent-sky : transparent;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 3px;
+                height: 20px;
+                border-radius: Theme.radius-xs;
+                background: root.active ? Theme.accent-sky : transparent;
+            }
         }
 
         Text {
@@ -514,30 +533,33 @@ export component NavItem inherits Rectangle {
             font-weight: root.active ? 700 : 500;
             vertical-alignment: center;
             horizontal-stretch: 1;
+            wrap: word-wrap;
         }
 
-        if root.badge != "" && (root.badge == "!" || root.badge-warn) : Rectangle {
-            min-width: 18px;
-            height: 18px;
-            y: 10px;
-            border-radius: Theme.radius-pill;
-            background: Theme.accent-amber-soft;
-            border-color: Theme.accent-amber;
-            border-width: 1px;
+        if root.badge != "" && (root.badge == "!" || root.badge-warn) : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                min-width: 18px;
+                min-height: 18px;
+                border-radius: Theme.radius-pill;
+                background: Theme.accent-amber-soft;
+                border-color: Theme.accent-amber;
+                border-width: 1px;
 
-            HorizontalLayout {
-                padding-left: 5px;
-                padding-right: 5px;
-                alignment: center;
+                HorizontalLayout {
+                    padding-left: Theme.space-xs;
+                    padding-right: Theme.space-xs;
+                    alignment: center;
 
-                Text {
-                    accessible-role: none;
-                    text: root.badge;
-                    color: Theme.accent-amber;
-                    font-size: Theme.font-xs;
-                    font-weight: 800;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                    Text {
+                        accessible-role: none;
+                        text: root.badge;
+                        color: Theme.accent-amber;
+                        font-size: Theme.font-xs;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
@@ -584,14 +606,14 @@ export component MetricTile inherits Rectangle {
             color: root.value-color;
             font-size: Theme.font-kpi;
             font-weight: 700;
-            overflow: elide;
+            wrap: word-wrap;
         }
 
         if root.subtext != "" : Text {
             text: root.subtext;
             color: Theme.text-muted;
             font-size: Theme.font-xs;
-            overflow: elide;
+            wrap: word-wrap;
         }
     }
 }

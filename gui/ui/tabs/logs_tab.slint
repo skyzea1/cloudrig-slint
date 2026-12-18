@@ -4,6 +4,7 @@ import { AppState, AppLogic } from "../types.slint";
 import { SectionHeading, ActionButton, SegmentedBar, SegmentedOption, StatusPill } from "../components.slint";
 
 export component LogsTab inherits VerticalLayout {
+    in property <bool> compact: false;
     out property <length> logs-viewport-y: logs-list.content-y;
     out property <length> logs-visible-height: logs-list.visible-height;
     out property <length> logs-viewport-height: logs-list.content-height;
@@ -36,7 +37,7 @@ export component LogsTab inherits VerticalLayout {
                 text: "Unified frontend UI, config persistence, and backend CLI diagnostics · Config: \{AppState.env-path}";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
-                overflow: elide;
+                wrap: word-wrap;
             }
         }
 
@@ -262,7 +263,7 @@ export component LogsTab inherits VerticalLayout {
                                     accessible-name: "Copy log line \{idx + 1}";
                                     variant: "ghost";
                                     compact: true;
-                                    height: 24px;
+                                    min-height: 24px;
                                     clicked => { AppLogic.copy-log-line(row.text); }
                                 }
                             }

@@ -77,7 +77,7 @@ component BootstrapStageItem inherits Rectangle {
                 font-size: Theme.font-sm;
                 font-weight: (root.is-failed || root.is-running) ? 600 : 400;
                 vertical-alignment: center;
-                overflow: elide;
+                wrap: word-wrap;
             }
         }
 
@@ -94,6 +94,7 @@ component BootstrapStageItem inherits Rectangle {
 }
 
 export component HomeTab inherits VerticalLayout {
+    in property <bool> compact: false;
     spacing: Theme.space-md;
     alignment: start;
 
@@ -235,7 +236,7 @@ export component HomeTab inherits VerticalLayout {
     Card {
         accessible-title: "\{AppState.provider-short} Cloud Rig";
 
-        HorizontalLayout {
+        if !root.compact : HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
 
@@ -249,7 +250,7 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 if AppState.active-target-name != "" : Rectangle {
-                    height: 24px;
+                    min-height: 24px;
                     vertical-stretch: 0;
                     background: AppState.active-target-is-selected ? Theme.accent-sky-soft : Theme.bg-input;
                     border-color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.border-strong;
@@ -271,7 +272,7 @@ export component HomeTab inherits VerticalLayout {
                             font-size: Theme.font-xs;
                             font-weight: 600;
                             vertical-alignment: center;
-                            overflow: elide;
+                            wrap: word-wrap;
                         }
                     }
                 }
@@ -321,6 +322,84 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
+        if root.compact : VerticalLayout {
+            spacing: Theme.space-xs;
+
+            SectionHeading {
+                text: "\{AppState.provider-short} Cloud Rig";
+                level: 2;
+            }
+
+            if AppState.active-target-name != "" : Rectangle {
+                vertical-stretch: 0;
+                background: AppState.active-target-is-selected ? Theme.accent-sky-soft : Theme.bg-input;
+                border-color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.border-strong;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+
+                    Text {
+                        text: AppState.active-target-location != ""
+                            ? "Managing: \{AppState.active-target-name} (\{AppState.active-target-location}) · \{AppState.active-target-source}"
+                            : "Managing: \{AppState.active-target-name} · \{AppState.active-target-source}";
+                        color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-xs;
+                alignment: start;
+
+                StatusPill {
+                    text: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING")
+                        ? AppState.vm-state
+                        : AppState.boot-wait-active
+                            ? "● BOOTING · \{AppState.boot-elapsed-text}"
+                            : (AppState.vm-running && AppState.sunshine-ready)
+                                ? "● ONLINE READY"
+                                : AppState.vm-state;
+                    accent: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky
+                        : AppState.boot-wait-active ? Theme.accent-sky
+                        : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green
+                        : AppState.vm-running ? Theme.accent-sky
+                        : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber
+                        : AppState.vm-missing ? Theme.text-muted
+                        : Theme.accent-sky;
+                    bg: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky-soft
+                        : AppState.boot-wait-active ? Theme.accent-sky-soft
+                        : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green-soft
+                        : AppState.vm-running ? Theme.accent-sky-soft
+                        : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber-soft
+                        : Theme.bg-input;
+                }
+
+                if AppState.boot-wait-active || AppState.vm-running : StatusPill {
+                    text: AppState.sunshine-ready ? "Sunshine: Online" : "Sunshine: Checking...";
+                    accent: AppState.sunshine-ready ? Theme.accent-green : Theme.text-muted;
+                    bg: AppState.sunshine-ready ? Theme.accent-green-soft : Theme.bg-input;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: start;
+                StatusPill {
+                    text: AppState.auto-stop-on-exit ? "Auto-Stop on Exit: ON" : "Auto-Stop on Exit: OFF";
+                    accent: AppState.auto-stop-on-exit ? Theme.accent-green : Theme.accent-amber;
+                    bg: AppState.auto-stop-on-exit ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                }
+            }
+        }
+
         // Compact Active-VM Target Switcher (keeps target switching on HomeTab even when Multi-VM Tracker is relocated)
         if AppState.cloud-synced && !AppState.cloud-syncing && AppState.active-vms.length > 0 : HorizontalLayout {
             spacing: Theme.space-xs;
@@ -343,8 +422,33 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
-        // 4-Column KPI Strip
-        HorizontalLayout {
+        // 4-Column KPI Strip (stacks vertically below 840px)
+        if !root.compact : HorizontalLayout {
+            spacing: Theme.space-sm;
+
+            MetricTile {
+                label: "LOCATION";
+                value: AppState.vm-location;
+            }
+            MetricTile {
+                label: "MACHINE TYPE";
+                value: AppState.vm-shape;
+            }
+            MetricTile {
+                label: "EST. HOURLY RATE";
+                value: AppState.vm-spot-rate;
+                value-color: Theme.accent-sky;
+            }
+            MetricTile {
+                label: "SESSION TIMER";
+                value: AppState.boot-wait-active ? "Starting..." : AppState.vm-session-timer;
+                value-color: AppState.boot-wait-active ? Theme.accent-sky
+                    : AppState.vm-running ? Theme.accent-green
+                    : Theme.text-muted;
+            }
+        }
+
+        if root.compact : VerticalLayout {
             spacing: Theme.space-sm;
 
             MetricTile {
@@ -946,7 +1050,7 @@ export component HomeTab inherits VerticalLayout {
                         font-size: Theme.font-xs;
                         font-weight: 600;
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;
                     }
                 }
 
@@ -968,7 +1072,7 @@ export component HomeTab inherits VerticalLayout {
                         font-size: Theme.font-xs;
                         font-weight: 600;
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;
                     }
                 }
             }

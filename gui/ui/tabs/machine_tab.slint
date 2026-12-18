@@ -4,6 +4,7 @@ import { AppState, AppLogic } from "../types.slint";
 import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedBar, SegmentedOption, MetricTile, LiveStatusText, LabeledComboBox, LabeledLineEdit, RequiredFieldsLegend } from "../components.slint";
 
 export component MachineTab inherits VerticalLayout {
+    in property <bool> compact: false;
     spacing: Theme.space-md;
     alignment: start;
 
@@ -21,7 +22,7 @@ export component MachineTab inherits VerticalLayout {
                 SectionHeading {
                     text: "\{AppState.provider-short} VM Configuration Wizard";
                     level: 2;
-                    overflow: elide;
+                    wrap: word-wrap;
                 }
                 Text {
                     text: "Configure OS & Storage, Provisioning, then Region, Zone & GPU.";
@@ -47,30 +48,78 @@ export component MachineTab inherits VerticalLayout {
         }
 
         // 4-Stage Wizard Stepper Bar (clickable like GCP Compute Engine left-nav / stepper)
-        if !AppState.machine-show-all : SegmentedBar {
-            SegmentedOption {
-                horizontal-stretch: 1;
-                text: "1. OS & Storage";
-                active: AppState.machine-wizard-step == 0;
-                clicked => { AppState.machine-wizard-step = 0; }
+        if !AppState.machine-show-all : Rectangle {
+            min-height: 40px;
+            vertical-stretch: 0;
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+
+            if !root.compact : HorizontalLayout {
+                padding: Theme.space-xs;
+                spacing: Theme.space-xs;
+
+                SegmentedOption {
+                    horizontal-stretch: 1;
+                    text: "1. OS & Storage";
+                    active: AppState.machine-wizard-step == 0;
+                    clicked => { AppState.machine-wizard-step = 0; }
+                }
+                SegmentedOption {
+                    horizontal-stretch: 1;
+                    text: "2. Provisioning";
+                    active: AppState.machine-wizard-step == 1;
+                    clicked => { AppState.machine-wizard-step = 1; }
+                }
+                SegmentedOption {
+                    horizontal-stretch: 1;
+                    text: "3. Region & GPU";
+                    active: AppState.machine-wizard-step == 2;
+                    clicked => { AppState.machine-wizard-step = 2; }
+                }
+                SegmentedOption {
+                    horizontal-stretch: 1;
+                    text: "4. Review";
+                    active: AppState.machine-wizard-step == 3;
+                    clicked => { AppState.machine-wizard-step = 3; }
+                }
             }
-            SegmentedOption {
-                horizontal-stretch: 1;
-                text: "2. Provisioning";
-                active: AppState.machine-wizard-step == 1;
-                clicked => { AppState.machine-wizard-step = 1; }
-            }
-            SegmentedOption {
-                horizontal-stretch: 1;
-                text: "3. Region & GPU";
-                active: AppState.machine-wizard-step == 2;
-                clicked => { AppState.machine-wizard-step = 2; }
-            }
-            SegmentedOption {
-                horizontal-stretch: 1;
-                text: "4. Review";
-                active: AppState.machine-wizard-step == 3;
-                clicked => { AppState.machine-wizard-step = 3; }
+
+            if root.compact : VerticalLayout {
+                padding: 4px;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    SegmentedOption {
+                        horizontal-stretch: 1;
+                        text: "1. OS & Storage";
+                        active: AppState.machine-wizard-step == 0;
+                        clicked => { AppState.machine-wizard-step = 0; }
+                    }
+                    SegmentedOption {
+                        horizontal-stretch: 1;
+                        text: "2. Provisioning";
+                        active: AppState.machine-wizard-step == 1;
+                        clicked => { AppState.machine-wizard-step = 1; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    SegmentedOption {
+                        horizontal-stretch: 1;
+                        text: "3. Region & GPU";
+                        active: AppState.machine-wizard-step == 2;
+                        clicked => { AppState.machine-wizard-step = 2; }
+                    }
+                    SegmentedOption {
+                        horizontal-stretch: 1;
+                        text: "4. Review";
+                        active: AppState.machine-wizard-step == 3;
+                        clicked => { AppState.machine-wizard-step = 3; }
+                    }
+                }
             }
         }
 
@@ -99,7 +148,7 @@ export component MachineTab inherits VerticalLayout {
                         color: Theme.text-secondary;
                         font-size: Theme.font-xs;
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;
                         horizontal-stretch: 1;
                     }
                     Text {
@@ -107,7 +156,7 @@ export component MachineTab inherits VerticalLayout {
                         color: Theme.text-secondary;
                         font-size: Theme.font-xs;
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;
                         horizontal-stretch: 1;
                     }
                     Text {
@@ -509,7 +558,7 @@ export component MachineTab inherits VerticalLayout {
                 SectionHeading {
                     text: "3. \{AppState.provider-short} Region, Zone & Live GPU Catalog";
                     level: 3;
-                    overflow: elide;
+                    wrap: word-wrap;
                 }
                 Text {
                     text: "Pick Region & Zone, filter by GPU type/count, and select a machine.";
@@ -772,8 +821,8 @@ export component MachineTab inherits VerticalLayout {
                 : "Columns: Instance, GPU / Specs, Spot / hr, On-Demand, Status, Action";
             row-count: AppState.gpu-presets.length;
 
-            // Header row (rebalanced so GPU / Specs gets priority width at 920px)
-            HorizontalLayout {
+            // Header row (hidden in compact stacked mode below 840px)
+            if !root.compact : HorizontalLayout {
                 padding: Theme.space-sm;
                 spacing: Theme.space-sm;
                 Text { text: AppState.provider-index == 0 ? "Machine" : "Instance"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 108px; accessible-role: none; }
@@ -795,63 +844,129 @@ export component MachineTab inherits VerticalLayout {
                     : "Instance: \{preset.machine-type}, GPU / Specs: \{preset.gpu-label}";
                 row-description: "Spot / hr: \{preset.spot-price}, On-Demand: \{preset.ondemand-price}, Status: \{preset.source-label}, Action: \{preset.selected ? "Selected" : "Available"}";
 
-                Text {
-                    text: preset.machine-type;
-                    color: preset.selected ? Theme.accent-green : Theme.text-primary;
-                    font-size: Theme.font-sm;
-                    font-weight: 700;
-                    width: 108px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                Text {
-                    text: preset.gpu-label;
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
+                if !root.compact : HorizontalLayout {
+                    spacing: 6px;
                     horizontal-stretch: 1;
-                    vertical-alignment: center;
-                    wrap: word-wrap;
-                }
-                Text {
-                    text: preset.spot-price;
-                    color: preset.selected ? Theme.accent-green : Theme.accent-sky;
-                    font-size: Theme.font-sm;
-                    font-weight: 700;
-                    width: 70px;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: preset.ondemand-price;
-                    color: Theme.text-muted;
-                    font-size: Theme.font-sm;
-                    width: 78px;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: preset.source-label;
-                    color: preset.live-price ? Theme.accent-green : Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    font-weight: 600;
-                    width: 42px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-                HorizontalLayout {
-                    width: 74px;
-                    alignment: end;
-                    if preset.selected : StatusPill {
-                        text: "Selected";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
+
+                    Text {
+                        text: preset.machine-type;
+                        color: preset.selected ? Theme.accent-green : Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        font-weight: 700;
+                        width: 108px;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
                     }
-                    if !preset.selected : ActionButton {
-                        text: "Select";
-                        accessible-name: "Select \{preset.machine-type} (\{preset.gpu-label})";
-                        compact: true;
-                        enabled: !AppState.saving-config && !AppState.cloud-sync-busy;
-                        clicked => { AppLogic.select-gpu-preset(preset.machine-type, preset.gpu-type); }
+                    Text {
+                        text: preset.gpu-label;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-sm;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: preset.spot-price;
+                        color: preset.selected ? Theme.accent-green : Theme.accent-sky;
+                        font-size: Theme.font-sm;
+                        font-weight: 700;
+                        width: 70px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: preset.ondemand-price;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-sm;
+                        width: 78px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: preset.source-label;
+                        color: preset.live-price ? Theme.accent-green : Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        width: 42px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    HorizontalLayout {
+                        width: 74px;
+                        alignment: end;
+                        if preset.selected : StatusPill {
+                            text: "Selected";
+                            accent: Theme.accent-green;
+                            bg: Theme.accent-green-soft;
+                        }
+                        if !preset.selected : ActionButton {
+                            text: "Select";
+                            accessible-name: "Select \{preset.machine-type} (\{preset.gpu-label})";
+                            compact: true;
+                            enabled: !AppState.saving-config && !AppState.cloud-sync-busy;
+                            clicked => { AppLogic.select-gpu-preset(preset.machine-type, preset.gpu-type); }
+                        }
+                    }
+                }
+
+                if root.compact : VerticalLayout {
+                    spacing: Theme.space-sm;
+                    horizontal-stretch: 1;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        alignment: space-between;
+
+                        Text {
+                            text: preset.machine-type;
+                            color: preset.selected ? Theme.accent-green : Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space-xs;
+                            alignment: end;
+
+                            Text {
+                                text: preset.source-label;
+                                color: preset.live-price ? Theme.accent-green : Theme.text-muted;
+                                font-size: Theme.font-xs;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+
+                            if preset.selected : StatusPill {
+                                text: "Selected";
+                                accent: Theme.accent-green;
+                                bg: Theme.accent-green-soft;
+                            }
+                            if !preset.selected : ActionButton {
+                                text: "Select";
+                                accessible-name: "Select \{preset.machine-type} (\{preset.gpu-label})";
+                                compact: true;
+                                enabled: !AppState.saving-config && !AppState.cloud-sync-busy;
+                                clicked => { AppLogic.select-gpu-preset(preset.machine-type, preset.gpu-type); }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: preset.gpu-label;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-sm;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: "Spot: \{preset.spot-price}  ·  On-Demand: \{preset.ondemand-price}";
+                        color: preset.selected ? Theme.accent-green : Theme.accent-sky;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        wrap: word-wrap;
                     }
                 }
             }
