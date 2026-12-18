@@ -735,3 +735,343 @@ mod a11y_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use slint::platform::{Key, WindowEvent};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn collect_slint_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("ui directory should be readable")
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_slint_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("slint") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn parse_px_property(line: &str, prop: &str) -> Option<f32> {
+        let trimmed = line.trim();
+        let needle = format!("{prop}:");
+        let idx = trimmed.find(&needle)?;
+        // Ensure property name isn't a suffix of another property like `min-height:`
+        if idx > 0 {
+            let prev = trimmed.as_bytes()[idx - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'-' || prev == b'_' {
+                return None;
+            }
+        }
+        let rest = trimmed[idx + needle.len()..].trim();
+        let px_idx = rest.find("px")?;
+        let num_str = rest[..px_idx].trim();
+        num_str.parse::<f32>().ok()
+    }
+
+    #[test]
+    fn no_fixed_control_heights_or_hardcoded_y_offsets_in_slint_ui() {
+        let ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let mut files = Vec::new();
+        collect_slint_files(&ui_dir, &mut files);
+        assert!(!files.is_empty(), "expected .slint files under gui/ui/");
+
+        let mut violations = Vec::new();
+        for file in files {
+            let rel = file
+                .strip_prefix(&ui_dir)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let content = fs::read_to_string(&file).expect("read .slint file");
+            let lines: Vec<&str> = content.lines().collect();
+
+            for (i, line) in lines.iter().enumerate() {
+                if let Some(h) = parse_px_property(line, "height") {
+                    if h >= 20.0 {
+                        let context_start = i.saturating_sub(4);
+                        let context = lines[context_start..=i].join("\n");
+                        let is_allowed_icon = (rel == "app.slint"
+                            && context.contains("assets/logo.svg"))
+                            || (rel == "components.slint" && context.contains("width: 3px;"))
+                            || (rel == "components.slint"
+                                && context.contains("width: 20px;")
+                                && context.contains("show-alert-icon"))
+                            || (rel == "tabs/home_tab.slint"
+                                && (context.contains("width: 20px;")
+                                    || context.contains("width: 22px;"))
+                                && lines
+                                    .get(i + 1)
+                                    .is_some_and(|next| next.contains("border-radius:")));
+                        if !is_allowed_icon {
+                            violations.push(format!(
+                                "{}:{}: fixed height {}px on non-icon control ({})",
+                                rel,
+                                i + 1,
+                                h,
+                                line.trim()
+                            ));
+                        }
+                    }
+                }
+
+                if let Some(y) = parse_px_property(line, "y") {
+                    if y > 2.0 {
+                        violations.push(format!(
+                            "{}:{}: hardcoded y offset {}px ({})",
+                            rel,
+                            i + 1,
+                            y,
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Found fixed height or hardcoded y-offset violations:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    fn extract_block(src: &str, start_idx: usize) -> &str {
+        let open = src[start_idx..]
+            .find('{')
+            .map(|o| start_idx + o)
+            .expect("expected '{'");
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, ch) in src[open..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &src[open + 1..open + offset];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced braces in Slint block");
+    }
+
+    fn extract_direct_child_blocks(block: &str) -> Vec<&str> {
+        let mut children = Vec::new();
+        let mut depth = 0usize;
+        let mut child_start = None;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (idx, ch) in block.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '{' => {
+                    if depth == 0 {
+                        child_start = Some(idx + 1);
+                    }
+                    depth += 1;
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(start) = child_start.take() {
+                            children.push(&block[start..idx]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        children
+    }
+
+    fn extract_col_sizing(child_block: &str) -> String {
+        // Inspect only top-level properties of the direct child (ignore nested blocks)
+        let mut depth = 0usize;
+        let mut top_level = String::new();
+        for ch in child_block.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => top_level.push(ch),
+                _ => {}
+            }
+        }
+        for stmt in top_level.split(';') {
+            let s = stmt.trim();
+            if let Some(rest) = s.strip_prefix("width:") {
+                return format!("width:{}", rest.trim());
+            }
+            if let Some(rest) = s.strip_prefix("horizontal-stretch:") {
+                return format!("stretch:{}", rest.trim());
+            }
+        }
+        "auto".to_string()
+    }
+
+    #[test]
+    fn data_table_header_and_row_column_widths_match() {
+        let tabs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/tabs");
+        let mut files = Vec::new();
+        collect_slint_files(&tabs_dir, &mut files);
+
+        let mut checked_tables = 0usize;
+        for file in files {
+            let content = fs::read_to_string(&file).expect("read tab .slint");
+            let mut search_from = 0usize;
+            while let Some(pos) = content[search_from..].find("DataTable {") {
+                let table_start = search_from + pos;
+                let table_body = extract_block(&content, table_start);
+
+                let header_pos = table_body
+                    .find("HorizontalLayout {")
+                    .expect("DataTable should have a header HorizontalLayout");
+                let header_body = extract_block(table_body, header_pos);
+                let header_cols: Vec<String> = extract_direct_child_blocks(header_body)
+                    .into_iter()
+                    .map(extract_col_sizing)
+                    .collect();
+
+                let row_pos = table_body
+                    .find("DataTableRow {")
+                    .expect("DataTable should have a DataTableRow");
+                let row_body = extract_block(table_body, row_pos);
+                let desktop_row_body =
+                    if let Some(rel_pos) = row_body.find("if !root.compact : HorizontalLayout {") {
+                        extract_block(row_body, rel_pos)
+                    } else {
+                        row_body
+                    };
+                let row_cols: Vec<String> = extract_direct_child_blocks(desktop_row_body)
+                    .into_iter()
+                    .map(extract_col_sizing)
+                    .collect();
+
+                assert_eq!(
+                    header_cols,
+                    row_cols,
+                    "DataTable column sizing mismatch in {}",
+                    file.display()
+                );
+                checked_tables += 1;
+                search_from = table_start + "DataTable {".len();
+            }
+        }
+
+        assert!(
+            checked_tables >= 3,
+            "expected at least 3 DataTables (machine, safety, config), checked {checked_tables}"
+        );
+    }
+
+    #[test]
+    fn responsive_layouts_and_wrapping_controls_configured() {
+        let ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let app = fs::read_to_string(ui_dir.join("app.slint")).expect("read app.slint");
+        let components =
+            fs::read_to_string(ui_dir.join("components.slint")).expect("read components.slint");
+        let spending = fs::read_to_string(ui_dir.join("tabs/spending_tab.slint"))
+            .expect("read spending_tab.slint");
+        let home =
+            fs::read_to_string(ui_dir.join("tabs/home_tab.slint")).expect("read home_tab.slint");
+        let machine = fs::read_to_string(ui_dir.join("tabs/machine_tab.slint"))
+            .expect("read machine_tab.slint");
+        let safety = fs::read_to_string(ui_dir.join("tabs/safety_tab.slint"))
+            .expect("read safety_tab.slint");
+
+        // #235 ConfirmActionModal replaces the legacy destroy modal; keep #232's narrow-safe width.
+        assert!(components.contains("width: min(560px, root.width - 48px);"));
+        assert!(components.contains("option-checkbox := CheckBox"));
+        // #236 responsive shell collapses below 840px; tabs reflow via `root.compact`.
+        assert!(app.contains("out property <bool> compact-layout: root.width < 840px;"));
+        assert!(!app.contains("y: 15px;"));
+
+        assert!(!spending.contains("input-width: 280px;"));
+        assert!(spending.contains("root.compact"));
+        assert!(home.contains("root.compact") || home.contains("compact"));
+        assert!(machine.contains("root.compact"));
+        assert!(safety.contains("text: q.note;"));
+        assert!(safety.contains("wrap: word-wrap;"));
+    }
+
+    #[test]
+    fn destroy_modal_checkbox_and_tabs_work_at_920x620() {
+        controller::run_on_slint_thread(|ui| {
+            let win = ui.window();
+            win.set_size(slint::LogicalSize::new(920.0, 620.0));
+
+            let state = ui.global::<AppState>();
+
+            // Exercise every tab at 920x620 (2x2 KPI reflow) and 1140x760 (4-column KPI strip)
+            for tab in 0..=6 {
+                state.set_active_tab(tab);
+            }
+            win.set_size(slint::LogicalSize::new(1140.0, 760.0));
+            for tab in 0..=6 {
+                state.set_active_tab(tab);
+            }
+            win.set_size(slint::LogicalSize::new(920.0, 620.0));
+
+            // Verify destroy modal focus trap & Space toggle on confirm-destroy-checkbox in both GCP and AWS modes
+            for provider_idx in [0, 1] {
+                state.set_provider_index(provider_idx);
+                state.set_confirm_action_title("Confirm Delete Cloud VM".into());
+                state.set_confirm_action_variant("danger".into());
+                state.set_confirm_action_show_checkbox(true);
+                state.set_confirm_action_checkbox_label(
+                    "Include disks and related resources".into(),
+                );
+                state.set_confirm_action_checkbox_checked(false);
+                state.set_confirm_action_open(true);
+
+                // Cancel -> Yes, Delete VM -> confirm-destroy-checkbox
+                for key in [Key::Tab, Key::Tab, Key::Space] {
+                    let text: slint::SharedString = key.into();
+                    win.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                    win.dispatch_event(WindowEvent::KeyReleased { text });
+                }
+                assert!(
+                    state.get_confirm_action_checkbox_checked(),
+                    "Space on focused confirm-destroy-checkbox should toggle destroy_include_resources for provider {provider_idx}"
+                );
+
+                // Escape closes modal and resets checkbox
+                let esc: slint::SharedString = Key::Escape.into();
+                win.dispatch_event(WindowEvent::KeyPressed { text: esc.clone() });
+                win.dispatch_event(WindowEvent::KeyReleased { text: esc });
+                assert!(!state.get_confirm_action_open());
+                assert!(!state.get_confirm_action_checkbox_checked());
+            }
+        });
+    }
+}

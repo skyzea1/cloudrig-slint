@@ -56,7 +56,7 @@ export component SafetyTab inherits VerticalLayout {
             alignment: start;
 
             CheckBox {
-                height: 28px;
+                min-height: 28px;
                 text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
                 enabled: !AppState.saving-config && AppState.backend-ok;
                 checked <=> AppState.auto-stop-on-exit;
@@ -183,7 +183,7 @@ export component SafetyTab inherits VerticalLayout {
                             text: AppState.watchdog-syncing ? "Syncing..."
                                 : (AppState.watchdog-sync-state == "failed" ? "Retry Sync" : "Sync Now");
                             compact: true;
-                            height: 28px;
+                            min-height: 28px;
                             enabled: !AppState.watchdog-syncing && !AppState.vm-action-busy && AppState.backend-ok && !AppState.safety-has-errors;
                             clicked => { AppLogic.sync-watchdog-limits(); }
                         }
@@ -283,7 +283,7 @@ export component SafetyTab inherits VerticalLayout {
                         alignment: end;
                         ActionButton {
                             text: "Arm Daily Stop";
-                            height: 34px;
+                            min-height: 34px;
                             compact: true;
                             enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok && !AppState.safety-has-errors;
                             loading: AppState.vm-action-busy && AppState.active-action-kind == "arm-daily-stop";
@@ -407,7 +407,7 @@ export component SafetyTab inherits VerticalLayout {
                         alignment: end;
                         ActionButton {
                             text: "Arm Daily Stop";
-                            height: 34px;
+                            min-height: 34px;
                             compact: true;
                             enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok && !AppState.safety-has-errors;
                             loading: AppState.vm-action-busy && AppState.active-action-kind == "arm-daily-stop";
@@ -457,7 +457,7 @@ export component SafetyTab inherits VerticalLayout {
                 alignment: start;
 
                 CheckBox {
-                    height: 26px;
+                    min-height: 26px;
                     text: "Use custom cron schedule (advanced)";
                     checked <=> AppState.use-custom-cron;
                     toggled => { AppLogic.toggle-custom-cron(self.checked); }

@@ -1166,6 +1166,8 @@ export component AppWindow inherits Window {
         checkbox-checked <=> AppState.confirm-action-checkbox-checked;
         cancel => {
             AppLogic.confirm-action-cancel();
+            AppState.confirm-action-open = false;
+            AppState.confirm-action-checkbox-checked = false;
             root.restore-focus-to-active-nav();
         }
         confirm => {
@@ -1317,7 +1319,7 @@ export component AppWindow inherits Window {
 
                                 storage-size-input := LineEdit {
                                     width: 140px;
-                                    height: 34px;
+                                    min-height: 34px;
                                     placeholder-text: "e.g. 200";
                                     accessible-label: "New disk size in GB";
                                     text <=> AppState.storage-modal-new-size-gb;

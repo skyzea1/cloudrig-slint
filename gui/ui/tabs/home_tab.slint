@@ -501,7 +501,6 @@ export component HomeTab inherits VerticalLayout {
                         accessible-role: none;
                         width: 8px;
                         height: 8px;
-                        y: 6px;
                         border-radius: 4px;
                         background: AppState.session-phase == "stopping" ? Theme.accent-amber : Theme.accent-green;
                     }
@@ -1195,7 +1194,7 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 if AppState.bootstrap-source != "" : Rectangle {
-                    height: 24px;
+                    min-height: 24px;
                     vertical-stretch: 0;
                     background: Theme.bg-card-alt;
                     border-color: Theme.border-subtle;
@@ -1420,7 +1419,7 @@ export component HomeTab inherits VerticalLayout {
             spacing: Theme.space-sm;
 
             console-toggle := Rectangle {
-                height: 34px;
+                min-height: 34px;
                 vertical-stretch: 0;
                 background: console-ta.has-hover ? Theme.bg-hover : Theme.bg-card-alt;
                 border-color: console-fs.has-focus ? Theme.focus-ring : Theme.border-subtle;

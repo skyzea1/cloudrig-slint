@@ -428,7 +428,7 @@ export component SegmentedOption inherits Rectangle {
 export component SegmentedBar inherits Rectangle {
     in property <color> surface: Theme.bg-input;
 
-    height: 38px;
+    min-height: 38px;
     vertical-stretch: 0;
     background: root.surface;
     border-color: Theme.border-subtle;
@@ -664,8 +664,8 @@ export component CalloutBanner inherits Rectangle {
 
             if root.show-alert-icon : Rectangle {
                 accessible-role: none;
-                width: 24px;
-                height: 24px;
+                width: 20px;
+                height: 20px;
                 border-radius: Theme.radius-pill;
                 border-width: 1.5px;
                 border-color: root.accent;
@@ -1208,7 +1208,7 @@ export component AccessibleToast inherits Rectangle {
                     text: "Dismiss (Esc)";
                     accessible-name: "Dismiss notification (Escape)";
                     variant: "secondary";
-                    height: 28px;
+                    min-height: 28px;
                     compact: true;
                     clicked => { root.dismiss(); }
                 }
@@ -1328,7 +1328,7 @@ export component ConfirmActionModal inherits Rectangle {
                 alignment: center;
 
                 Rectangle {
-                    width: 490px;
+                    width: min(560px, root.width - 48px);
                     vertical-stretch: 0;
                     background: Theme.bg-card;
                     border-color: root.accent-color;
