@@ -1891,46 +1891,46 @@ fn build_aws_configure_command(cmd_path: &Path, aws_bin: &Path) -> Command {
     cmd
 }
 
+#[cfg(windows)]
+fn spawn_aws_configure_cmd() -> Result<(), String> {
+    let aws_bin = resolve_aws_cli_bin_from(
+        std::env::var_os("ProgramFiles"),
+        std::env::var_os("ProgramFiles(x86)"),
+    );
+    let cmd_path = crate::sysbin::resolve_system_binary("cmd.exe")
+        .map_err(|e| format!("Could not resolve cmd.exe for `aws configure`: {e}"))?;
+    let mut cmd = build_aws_configure_cmd(&cmd_path, &aws_bin);
+    cmd.spawn().map(|_| ()).map_err(|e| {
+        format!(
+            "Failed to launch terminal for `aws configure` ({}): {e}",
+            aws_bin.display()
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn spawn_aws_configure_cmd() -> Result<(), String> {
+    Err("Launching `aws configure` terminal is only supported on Windows.".to_string())
+}
+
+fn dispatch_aws_configure_result(tx: &Sender<BackendEvent>, result: Result<(), String>) {
+    match result {
+        Ok(()) => {
+            let _ = tx.send(BackendEvent::AwsConfigureResult {
+                ok: true,
+                message: "Opened terminal for `aws configure`. Click Sync Cloud after finishing."
+                    .to_string(),
+            });
+        }
+        Err(message) => {
+            let _ = tx.send(BackendEvent::AwsConfigureResult { ok: false, message });
+        }
+    }
+}
+
 pub fn run_aws_configure(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
-        #[cfg(windows)]
-        {
-            let aws_bin = resolve_aws_cli_bin_from(
-                std::env::var_os("ProgramFiles"),
-                std::env::var_os("ProgramFiles(x86)"),
-            );
-            let cmd_path = match crate::sysbin::resolve_system_binary("cmd.exe") {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[ERROR] Could not open terminal for `aws configure`: {e}"
-                    )));
-                    return;
-                }
-            };
-            let mut cmd = build_aws_configure_command(&cmd_path, &aws_bin);
-            match cmd.spawn() {
-                Ok(_) => {
-                    let _ = tx.send(BackendEvent::LogLine(
-                        "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
-                            .to_string(),
-                    ));
-                }
-                Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[ERROR] Failed to launch terminal for `aws configure` ({}): {e}",
-                        aws_bin.display()
-                    )));
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = tx.send(BackendEvent::LogLine(
-                "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
-                    .to_string(),
-            ));
-        }
+        dispatch_aws_configure_result(&tx, spawn_aws_configure_cmd());
     });
 }
 
@@ -3483,6 +3483,7 @@ enum JsonFetchErrorPolicy {
         generation: u64,
     },
     Latency,
+    Deps,
     Silent,
 }
 
@@ -3579,6 +3580,11 @@ impl JsonFetchErrorPolicy {
             }),
             Self::Latency => Some(BackendEvent::LatencyError(
                 failure.into_structured("Could not parse latency JSON"),
+            )),
+            Self::Deps => Some(BackendEvent::DepsError(
+                failure
+                    .into_structured("Could not parse dependency check JSON")
+                    .message,
             )),
             Self::Silent => None,
         }
@@ -3813,7 +3819,7 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
         None,
         ["deps", "--json"],
         BackendEvent::DepsLoaded,
-        JsonFetchErrorPolicy::Silent,
+        JsonFetchErrorPolicy::Deps,
     );
 }
 

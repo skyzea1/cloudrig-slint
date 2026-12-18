@@ -143,6 +143,9 @@ export global AppState {
 
     // Setup tab readiness state
     in-out property <string> saved-tailscale-auth-key: "";
+    in-out property <bool> deps-loading: true;
+    in-out property <string> deps-error: "";
+    in-out property <string> gcp-credentials-error: "";
     in-out property <bool> deps-all-ready: false;
     in-out property <string> deps-status-text: "Checking...";
     in-out property <bool> cloud-auth-ready: false;

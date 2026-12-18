@@ -968,6 +968,73 @@ const IANA_TIMEZONES: &[&str] = &[
     "Zulu",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedGcpCredentials {
+    pub project_id: String,
+}
+
+/// Validates a GCP service account JSON document without ever echoing secret values.
+pub fn validate_gcp_credentials_json(raw: &str) -> Result<ValidatedGcpCredentials, String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|_| "Invalid GCP service account JSON: malformed JSON syntax.".to_string())?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("Invalid GCP service account JSON: expected a JSON object.".to_string());
+    };
+    let cred_type = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if cred_type != "service_account" {
+        return Err(
+            "Invalid GCP service account JSON: 'type' must be \"service_account\".".to_string(),
+        );
+    }
+    let project_id = obj
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let client_email = obj
+        .get("client_email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let private_key = obj
+        .get("private_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+
+    let mut missing = Vec::new();
+    if project_id.is_empty() {
+        missing.push("project_id");
+    }
+    if client_email.is_empty() {
+        missing.push("client_email");
+    }
+    if private_key.is_empty() {
+        missing.push("private_key");
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "Invalid GCP service account JSON: missing required {} field(s).",
+            missing.join(", ")
+        ));
+    }
+    Ok(ValidatedGcpCredentials {
+        project_id: project_id.to_string(),
+    })
+}
+
+pub fn validate_gcp_credentials_file(
+    path: &std::path::Path,
+) -> Result<ValidatedGcpCredentials, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Could not read GCP service account JSON file: {e}"))?;
+    validate_gcp_credentials_json(&raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

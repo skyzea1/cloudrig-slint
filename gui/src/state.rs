@@ -940,6 +940,11 @@ pub enum BackendEvent {
         error_recovery: Option<ErrorRecovery>,
     },
     DepsLoaded(Vec<DepStatus>),
+    DepsError(String),
+    AwsConfigureResult {
+        ok: bool,
+        message: String,
+    },
     PairingStatusLoaded {
         generation: u64,
         status: PairingStatus,

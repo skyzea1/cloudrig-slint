@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, LiveStatusText, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, CalloutBanner, LiveStatusText, LabeledLineEdit } from "../components.slint";
 
 export component SetupTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -101,8 +101,12 @@ export component SetupTab inherits VerticalLayout {
                 }
                 StatusPill {
                     text: AppState.deps-status-text;
-                    accent: AppState.deps-all-ready ? Theme.accent-green : Theme.accent-amber;
-                    bg: AppState.deps-all-ready ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                    accent: AppState.deps-error != "" ? Theme.accent-red
+                        : AppState.deps-all-ready ? Theme.accent-green
+                        : Theme.accent-amber;
+                    bg: AppState.deps-error != "" ? Theme.accent-red-soft
+                        : AppState.deps-all-ready ? Theme.accent-green-soft
+                        : Theme.accent-amber-soft;
                 }
             }
 
@@ -184,8 +188,26 @@ export component SetupTab inherits VerticalLayout {
                 Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
             }
 
-            if AppState.dep-rows.length == 0 : Text {
+            if AppState.deps-error != "" : CalloutBanner {
+                message: "Dependency check failed: \{AppState.deps-error}";
+                accent: Theme.accent-red;
+                bg: Theme.accent-red-soft;
+                show-alert-icon: true;
+                live-region: AccessibleLiveness.assertive;
+                accessible-prefix: "Error";
+                action-label: "Recheck";
+                actions-enabled: AppState.backend-ok && !AppState.dep-installing;
+                action-clicked => { AppLogic.recheck-deps(); }
+            }
+
+            if AppState.deps-loading && AppState.dep-rows.length == 0 && AppState.deps-error == "" : Text {
                 text: "Checking installed local tools...";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+            }
+
+            if !AppState.deps-loading && AppState.dep-rows.length == 0 && AppState.deps-error == "" : Text {
+                text: "No local tools reported. Click Recheck to probe again.";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
             }
@@ -293,12 +315,18 @@ export component SetupTab inherits VerticalLayout {
                 }
                 if AppState.gcp-credentials-file != "" : Text {
                     text: AppState.gcp-credentials-file;
-                    color: Theme.text-muted;
+                    color: AppState.gcp-credentials-error != "" ? Theme.accent-red : Theme.text-muted;
                     font-size: Theme.font-xs;
                     vertical-alignment: center;
                     overflow: elide;
                     horizontal-stretch: 1;
                 }
+            }
+            if AppState.gcp-credentials-error != "" : Text {
+                text: AppState.gcp-credentials-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
             }
             if AppState.cred-test-message != "" : Text {
                 text: AppState.cred-test-message;

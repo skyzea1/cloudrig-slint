@@ -2922,6 +2922,12 @@ impl AppController {
                 if !available {
                     self.cloud_syncing = false;
                     state.set_cloud_syncing(false);
+                    state.set_deps_loading(false);
+                    state.set_deps_error(
+                        "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
+                    );
+                    state.set_deps_all_ready(false);
+                    state.set_deps_status_text("Unavailable".into());
                     self.sync_busy_state(ui);
                     state.set_banner_ok(false);
                     if let Some(ref err) = extract_error {
@@ -3525,7 +3531,35 @@ impl AppController {
             }
             BackendEvent::DepsLoaded(deps) => {
                 self.deps = deps;
+                let state = ui.global::<AppState>();
+                state.set_deps_loading(false);
+                state.set_deps_error("".into());
                 self.sync_deps_model(ui);
+            }
+            BackendEvent::DepsError(err) => {
+                let state = ui.global::<AppState>();
+                state.set_deps_loading(false);
+                state.set_deps_error(err.clone().into());
+                state.set_deps_all_ready(false);
+                state.set_deps_status_text("Check Failed".into());
+                self.push_log_deferred(
+                    ui,
+                    format!("[ERROR] [DEPS] Dependency check failed: {err}"),
+                );
+            }
+            BackendEvent::AwsConfigureResult { ok, message } => {
+                if ok {
+                    self.push_log_deferred(ui, format!("[INFO] {message}"));
+                    self.show_toast(ui, true, message);
+                } else {
+                    self.push_log_deferred(ui, format!("[ERROR] {message}"));
+                    let state = ui.global::<AppState>();
+                    if !self.is_action_busy() {
+                        state.set_banner_ok(false);
+                        state.set_banner_text(message.clone().into());
+                    }
+                    self.show_toast(ui, false, message);
+                }
             }
             BackendEvent::PairingStatusLoaded { generation, status } => {
                 self.pairing_in_flight = false;
@@ -4451,6 +4485,43 @@ impl AppController {
         self.validate_all_inputs(ui);
         self.show_toast(ui, true, "Unsaved changes discarded.");
         self.push_ui_log(ui, "ui", "Discarded unsaved configuration edits.");
+    }
+
+    fn start_deps_check(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        state.set_deps_loading(true);
+        state.set_deps_error("".into());
+        if self.deps.is_empty() {
+            state.set_deps_status_text("Checking...".into());
+        }
+        backend::fetch_deps(self.tx.clone());
+    }
+
+    #[allow(dead_code)]
+    fn apply_selected_gcp_credentials(&mut self, ui: &AppWindow, path: &std::path::Path) {
+        let path_str = path.display().to_string();
+        let state = ui.global::<AppState>();
+        state.set_gcp_credentials_file(path_str.into());
+        match validation::validate_gcp_credentials_file(path) {
+            Ok(creds) => {
+                state.set_gcp_credentials_error("".into());
+                if state.get_gcp_project().trim().is_empty() {
+                    state.set_gcp_project(creds.project_id.into());
+                }
+                state.set_gcp_dirty(true);
+                self.sync_has_form_errors(&state);
+            }
+            Err(err) => {
+                state.set_gcp_credentials_error(err.clone().into());
+                self.sync_has_form_errors(&state);
+                self.update_setup_incomplete(ui);
+                self.push_ui_log(
+                    ui,
+                    "warn",
+                    format!("Rejected GCP credentials file {}: {err}", path.display()),
+                );
+            }
+        }
     }
 
     fn execute_pending_nav(&mut self, ui: &AppWindow) {
@@ -22487,6 +22558,54 @@ exit /b 0\r\n",
             assert!(ctrl_rc.borrow().action_in_flight);
             assert_eq!(state.get_banner_text().as_str(), "Running Pair Own PC...");
         });
+    }
+
+    #[test]
+    fn deps_error_exits_loading_state_and_recheck_recovers() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            let state = ui.global::<AppState>();
+
+            assert!(state.get_deps_loading());
+            tx.send(BackendEvent::DepsError(
+                "cloudrig deps exited with status 1".into(),
+            ))
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!state.get_deps_loading());
+            assert_eq!(
+                state.get_deps_error().as_str(),
+                "cloudrig deps exited with status 1"
+            );
+            assert_eq!(state.get_deps_status_text().as_str(), "Check Failed");
+
+            tx.send(BackendEvent::DepsLoaded(vec![])).unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!state.get_deps_loading());
+            assert!(state.get_deps_error().is_empty());
+        });
+    }
+
+    #[test]
+    fn gcp_credentials_json_validator_checks_required_fields() {
+        assert!(validation::validate_gcp_credentials_json("not json").is_err());
+        assert!(
+            validation::validate_gcp_credentials_json(r#"{"type":"authorized_user"}"#).is_err()
+        );
+        assert!(validation::validate_gcp_credentials_json(
+            r#"{"type":"service_account","project_id":"p"}"#
+        )
+        .is_err());
+        let ok = validation::validate_gcp_credentials_json(
+            r#"{"type":"service_account","project_id":"demo-proj","client_email":"sa@demo.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----
+X
+-----END PRIVATE KEY-----"}"#,
+        )
+        .expect("valid service account JSON");
+        assert_eq!(ok.project_id, "demo-proj");
     }
 
     #[test]
