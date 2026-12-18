@@ -320,7 +320,24 @@ export component AppWindow inherits Window {
     min-height: 620px;
     background: Theme.bg-canvas;
 
-    HorizontalLayout {
+    main-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        key-pressed(event) => {
+            if (event.text == Key.Escape
+                && AppState.toast-visible
+                && !AppState.confirm-destroy-open
+                && !AppState.unsaved-modal-open) {
+                AppLogic.dismiss-toast();
+                return accept;
+            }
+            return reject;
+        }
+
+        HorizontalLayout {
         // Left Navigation Sidebar
         Rectangle {
             width: 204px;
@@ -738,19 +755,23 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // Docked Save / Feedback Toast Notification Bar (in-flow, never covers content)
+            if AppState.toast-visible : AccessibleToast {
+                message: AppState.toast-text;
+                ok: AppState.toast-ok;
+                dismiss => {
+                    if (self.has-dismiss-focus) {
+                        root.restore-focus-after-unsaved-modal();
+                    }
+                    AppLogic.dismiss-toast();
+                }
+                paused-changed(paused) => { AppLogic.set-toast-paused(paused); }
+            }
+
             // Sticky Unified Save / Discard Bar for MachineTab, SafetyTab, and ConfigTab
             if root.show-save-bar : ConfigSaveBar { }
         }
-    }
-
-    // Floating Save / Feedback Toast Notification (bottom-right)
-    if AppState.toast-visible : AccessibleToast {
-        x: root.width - self.width - 24px;
-        y: root.height - self.height - (root.show-save-bar ? 74px : 24px);
-        message: AppState.toast-text;
-        ok: AppState.toast-ok;
-        dismiss => { AppLogic.dismiss-toast(); }
-        paused-changed(paused) => { AppLogic.set-toast-paused(paused); }
+        }
     }
 
     // Confirm Destroy Cloud VM Modal Overlay (compact centered dialog with focus trap & Escape close)
