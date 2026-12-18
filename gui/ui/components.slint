@@ -63,6 +63,8 @@ export component DataTable inherits Rectangle {
     in property <string> label;
     in property <string> description: "";
     in property <int> row-count: 0;
+    in property <length> table-padding: Theme.space-sm;
+    in property <length> table-spacing: Theme.space-xs;
 
     background: Theme.bg-input;
     border-color: Theme.border-subtle;
@@ -76,8 +78,8 @@ export component DataTable inherits Rectangle {
     accessible-item-count: root.row-count;
 
     VerticalLayout {
-        padding: Theme.space-sm;
-        spacing: Theme.space-xs;
+        padding: root.table-padding;
+        spacing: root.table-spacing;
         @children
     }
 }
@@ -90,11 +92,14 @@ export component DataTableRow inherits Rectangle {
     in property <length> row-spacing: Theme.space-sm;
     in property <string> row-label;
     in property <string> row-description: "";
-
-    background: root.selected ? Theme.accent-green-soft
+    in property <color> row-background: root.selected ? Theme.accent-green-soft
         : (Math.mod(root.row-index, 2) == 1 ? Theme.bg-card : transparent);
-    border-color: root.selected ? Theme.accent-green : transparent;
-    border-width: root.selected ? 1px : 0px;
+    in property <color> row-border-color: root.selected ? Theme.accent-green : transparent;
+    in property <length> row-border-width: root.selected ? 1px : 0px;
+
+    background: root.row-background;
+    border-color: root.row-border-color;
+    border-width: root.row-border-width;
     border-radius: Theme.radius-sm;
     vertical-stretch: 0;
 
@@ -427,6 +432,8 @@ export component SegmentedOption inherits Rectangle {
 
 export component SegmentedBar inherits Rectangle {
     in property <color> surface: Theme.bg-input;
+    in property <string> label: "";
+    in property <string> description: "";
 
     min-height: 38px;
     vertical-stretch: 0;
@@ -434,6 +441,9 @@ export component SegmentedBar inherits Rectangle {
     border-color: Theme.border-subtle;
     border-width: 1px;
     border-radius: Theme.radius-sm;
+    accessible-role: groupbox;
+    accessible-label: root.label;
+    accessible-description: root.description;
 
     HorizontalLayout {
         padding: Theme.space-xs;
@@ -445,6 +455,7 @@ export component SegmentedBar inherits Rectangle {
 export component NavItem inherits Rectangle {
     in property <string> label;
     in property <string> badge: "";
+    in property <string> accessible-badge: root.badge;
     in property <bool> badge-warn: false;
     in property <bool> active: false;
     in property <bool> enabled: true;
@@ -461,7 +472,7 @@ export component NavItem inherits Rectangle {
 
     accessible-role: tab;
     accessible-label: root.label;
-    accessible-description: root.badge;
+    accessible-description: root.accessible-badge;
     accessible-enabled: root.enabled;
     accessible-checked: root.active;
     accessible-item-selectable: true;

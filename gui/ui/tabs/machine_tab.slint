@@ -34,6 +34,7 @@ export component MachineTab inherits VerticalLayout {
 
             // View Mode Toggle: Step-by-Step vs Show All
             SegmentedBar {
+                label: "Machine view mode";
                 SegmentedOption {
                     text: "Step-by-Step";
                     active: !AppState.machine-show-all;
@@ -249,6 +250,7 @@ export component MachineTab inherits VerticalLayout {
             }
 
             SegmentedBar {
+                label: "VM operating system";
                 SegmentedOption {
                     text: "Linux (Ubuntu 22.04 + Steam)";
                     active: AppState.vm-os-mode-index == 0;
@@ -461,6 +463,7 @@ export component MachineTab inherits VerticalLayout {
             }
 
             SegmentedBar {
+                label: "Provisioning pricing model";
                 SegmentedOption {
                     text: "Spot VM (60–90% cheaper)";
                     active: AppState.use-spot;
@@ -491,6 +494,7 @@ export component MachineTab inherits VerticalLayout {
             }
 
             SegmentedBar {
+                label: "GCP network tier";
                 SegmentedOption {
                     text: "STANDARD (200 GiB/mo free)";
                     active: AppState.gcp-network-tier-index == 0;
@@ -768,6 +772,7 @@ export component MachineTab inherits VerticalLayout {
                     font-weight: 600;
                 }
                 SegmentedBar {
+                    label: "GPU vendor filter";
                     SegmentedOption {
                         text: "All";
                         active: AppState.gpu-filter-index == 0;

@@ -451,6 +451,7 @@ export component AppWindow inherits Window {
                     nav-config := NavItem {
                         label: "Config";
                         badge: AppState.has-unsaved-changes ? "●" : "";
+                            accessible-badge: AppState.has-unsaved-changes ? "Unsaved changes" : "";
                         active: AppState.active-tab == 5;
                         enabled: !root.compact-layout;
                         clicked => { AppLogic.request-tab-switch(5); }
@@ -458,6 +459,7 @@ export component AppWindow inherits Window {
                     nav-logs := NavItem {
                         label: "Logs";
                         badge: AppState.log-error-count > 0 ? "\{AppState.log-error-count} ERR" : "";
+                            accessible-badge: AppState.log-error-count == 1 ? "1 error" : (AppState.log-error-count > 1 ? "\{AppState.log-error-count} errors" : "");
                         active: AppState.active-tab == 6;
                         enabled: !root.compact-layout;
                         clicked => { AppLogic.request-tab-switch(6); }
@@ -549,6 +551,7 @@ export component AppWindow inherits Window {
 
                     // Provider Switcher
                     SegmentedBar {
+                        label: "Cloud provider";
                         SegmentedOption {
                             text: "GCP Spot GPU";
                             active: AppState.provider-index == 0;
@@ -599,6 +602,7 @@ export component AppWindow inherits Window {
                         }
 
                         SegmentedBar {
+                            label: "Display currency";
                             SegmentedOption {
                                 text: "RM";
                                 active: AppState.currency-index == 0;
@@ -1043,6 +1047,7 @@ export component AppWindow inherits Window {
                             NavItem {
                                 label: "Home";
                                 badge: AppState.active-vm-count > 1 ? "\{AppState.active-vm-count} LIVE" : ((AppState.vm-running || AppState.active-vm-count == 1) ? "LIVE" : "");
+                            accessible-badge: AppState.active-vm-count > 1 ? "\{AppState.active-vm-count} active VMs" : ((AppState.vm-running || AppState.active-vm-count == 1) ? "1 active VM" : "");
                                 active: AppState.active-tab == 0;
                                 clicked => {
                                     AppState.sidebar-drawer-open = false;
@@ -1085,6 +1090,7 @@ export component AppWindow inherits Window {
                             NavItem {
                                 label: "Config";
                                 badge: AppState.has-unsaved-changes ? "●" : "";
+                            accessible-badge: AppState.has-unsaved-changes ? "Unsaved changes" : "";
                                 active: AppState.active-tab == 5;
                                 clicked => {
                                     AppState.sidebar-drawer-open = false;
@@ -1094,6 +1100,7 @@ export component AppWindow inherits Window {
                             NavItem {
                                 label: "Logs";
                                 badge: AppState.log-error-count > 0 ? "\{AppState.log-error-count} ERR" : "";
+                            accessible-badge: AppState.log-error-count == 1 ? "1 error" : (AppState.log-error-count > 1 ? "\{AppState.log-error-count} errors" : "");
                                 active: AppState.active-tab == 6;
                                 clicked => {
                                     AppState.sidebar-drawer-open = false;
