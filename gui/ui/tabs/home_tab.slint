@@ -98,7 +98,9 @@ export component HomeTab inherits VerticalLayout {
     alignment: start;
 
     if AppState.setup-incomplete : CalloutBanner {
-        message: "Finish setup to get started: add your cloud credentials and Tailscale Auth Key.";
+        message: AppState.setup-missing-summary != ""
+            ? AppState.setup-missing-summary
+            : "Finish setup to get started: complete the remaining setup steps.";
         action-label: "Open Setup";
         accent: Theme.accent-amber;
         bg: Theme.accent-amber-soft;
@@ -142,81 +144,13 @@ export component HomeTab inherits VerticalLayout {
         primary-action-label: "Open Moonlight";
         action-label: "Dismiss";
         action-ghost: true;
-        actions-enabled: !AppState.busy && AppState.backend-ok;
+        actions-enabled: !AppState.vm-action-busy && AppState.backend-ok;
         show-alert-icon: true;
         accent: Theme.accent-amber;
         bg: Theme.accent-amber-soft;
         secondary-action-clicked => { AppLogic.copy-tailscale-ip(); }
         primary-action-clicked => { AppLogic.open-moonlight(); }
         action-clicked => { AppLogic.dismiss-pairing-recovery(); }
-    }
-
-    if AppState.error-hint != "" && AppState.error-hint-is-stockout : CalloutBanner {
-        message: AppState.error-hint;
-        secondary-action-label: "Retry Spot";
-        primary-action-label: AppState.error-hint-ondemand-label;
-        action-label: "Dismiss";
-        action-ghost: true;
-        actions-enabled: !AppState.busy && AppState.backend-ok;
-        show-alert-icon: true;
-        accent: Theme.accent-red;
-        text-color: #FFDAD6;
-        bg: Theme.accent-red-soft;
-        secondary-action-clicked => { AppLogic.retry-spot-create(); }
-        primary-action-clicked => { AppLogic.launch-on-demand(); }
-        action-clicked => { AppLogic.dismiss-error-hint(); }
-    }
-
-    if AppState.error-hint != "" && !AppState.error-hint-is-stockout : Rectangle {
-        vertical-stretch: 0;
-        background: Theme.accent-red-soft;
-        border-color: Theme.accent-red;
-        border-width: 1px;
-        border-radius: Theme.radius-md;
-
-        HorizontalLayout {
-            padding: 12px;
-            spacing: 10px;
-            alignment: space-between;
-
-            Text {
-                text: "Tip: \{AppState.error-hint}";
-                color: Theme.accent-red;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                wrap: word-wrap;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: end;
-
-                if AppState.vm-running : ActionButton {
-                    text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
-                    variant: "secondary";
-                    compact: true;
-                    enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
-                    clicked => { AppLogic.check-bootstrap(); }
-                }
-
-                if AppState.vm-running : ActionButton {
-                    text: "Stop VM";
-                    variant: "danger";
-                    compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
-                    clicked => { AppLogic.stop-box(); }
-                }
-
-                ActionButton {
-                    text: "Dismiss";
-                    variant: "secondary";
-                    compact: true;
-                    clicked => { AppLogic.dismiss-error-hint(); }
-                }
-            }
-        }
     }
 
     if AppState.bootstrap-failed : Rectangle {
@@ -274,7 +208,7 @@ export component HomeTab inherits VerticalLayout {
                     text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
                     variant: "secondary";
                     compact: true;
-                    enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
+                    enabled: !AppState.vm-action-busy && !AppState.checking-bootstrap && AppState.backend-ok;
                     clicked => { AppLogic.check-bootstrap(); }
                 }
 
@@ -282,7 +216,7 @@ export component HomeTab inherits VerticalLayout {
                     text: "Stop VM";
                     variant: "danger";
                     compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok && !AppState.vm-missing;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok && !AppState.vm-missing;
                     clicked => { AppLogic.stop-box(); }
                 }
             }
@@ -357,6 +291,12 @@ export component HomeTab inherits VerticalLayout {
                         : Theme.bg-input;
                 }
 
+                if AppState.session-active : StatusPill {
+                    text: AppState.session-phase == "stopping" ? "● AUTO-STOPPING..." : "● STREAMING LIVE";
+                    accent: AppState.session-phase == "stopping" ? Theme.accent-amber : Theme.accent-sky;
+                    bg: AppState.session-phase == "stopping" ? Theme.accent-amber-soft : Theme.accent-sky-soft;
+                }
+
                 if AppState.boot-wait-active || AppState.vm-running : StatusPill {
                     text: AppState.sunshine-ready
                         ? (AppState.active-target-name != "" ? "Sunshine: Online (\{AppState.active-target-name})" : "Sunshine: Online")
@@ -390,7 +330,7 @@ export component HomeTab inherits VerticalLayout {
                 text: vm.selected ? "● \{vm.name}" : vm.name;
                 variant: vm.selected ? "primary" : "secondary";
                 compact: true;
-                enabled: !vm.selected && !AppState.busy;
+                enabled: !vm.selected && !AppState.vm-action-busy;
                 clicked => { AppLogic.select-active-vm(vm.name); }
             }
         }
@@ -421,6 +361,65 @@ export component HomeTab inherits VerticalLayout {
                     : AppState.session-warning-level == 1 ? Theme.accent-amber
                     : AppState.vm-running ? Theme.accent-green
                     : Theme.text-muted;
+            }
+        }
+
+        // Inline Active-Session Status Strip (visible while Moonlight is streaming)
+        if AppState.session-active && !AppState.boot-wait-active : Rectangle {
+            background: AppState.session-phase == "stopping" ? Theme.accent-amber-soft : Theme.accent-green-soft;
+            border-color: AppState.session-phase == "stopping" ? Theme.accent-amber : Theme.accent-green;
+            border-width: 1px;
+            border-radius: Theme.radius-md;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding-left: Theme.space-md;
+                padding-right: Theme.space-md;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: Theme.space-md;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: start;
+                    horizontal-stretch: 1;
+
+                    Rectangle {
+                        accessible-role: none;
+                        width: 8px;
+                        height: 8px;
+                        y: 6px;
+                        border-radius: 4px;
+                        background: AppState.session-phase == "stopping" ? Theme.accent-amber : Theme.accent-green;
+                    }
+
+                    Text {
+                        text: AppState.session-phase == "stopping"
+                            ? "Moonlight closed — auto-stopping VM to halt GPU billing..."
+                            : (AppState.session-target != ""
+                                ? (AppState.auto-stop-on-exit
+                                    ? "Moonlight is streaming to \{AppState.session-target} — VM will auto-stop when Moonlight closes"
+                                    : "Moonlight is streaming to \{AppState.session-target}")
+                                : (AppState.auto-stop-on-exit
+                                    ? "Moonlight is live — VM will auto-stop when Moonlight closes"
+                                    : "Moonlight is live"));
+                        color: Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                ActionButton {
+                    text: "End Session & Stop VM";
+                    variant: "danger";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok && AppState.session-phase != "stopping";
+                    clicked => { AppLogic.stop-box(); }
+                }
             }
         }
 
@@ -768,15 +767,19 @@ export component HomeTab inherits VerticalLayout {
                     alignment: start;
 
                     ActionButton {
-                        text: AppState.preflight-running ? "Checking..." : "Start & Play";
+                        text: AppState.preflight-running ? "Checking..." : (AppState.session-active ? "Start & Play (Streaming)" : "Start & Play");
                         variant: "success";
-                        enabled: !AppState.busy && !AppState.preflight-running && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
+                        enabled: !AppState.vm-action-busy && !AppState.session-active && !AppState.preflight-running && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy;
+                        loading: AppState.vm-action-busy && AppState.active-action-kind == "start-play";
+                        loading-text: "Starting...";
                         clicked => { AppLogic.start-and-play(); }
                     }
                     Text {
-                        text: AppState.active-target-name != ""
-                            ? "Starts \{AppState.active-target-name} and opens Moonlight"
-                            : "Starts VM and opens Moonlight";
+                        text: AppState.session-active
+                            ? "Moonlight session active"
+                            : (AppState.active-target-name != ""
+                                ? "Starts \{AppState.active-target-name} and opens Moonlight"
+                                : "Starts VM and opens Moonlight");
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
                         horizontal-alignment: center;
@@ -788,8 +791,16 @@ export component HomeTab inherits VerticalLayout {
                     ActionButton {
                         text: AppState.vm-missing ? "Create VM Only" : "Start VM Only";
                         variant: "secondary";
-                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && (AppState.vm-missing || !AppState.vm-running);
-                        clicked => { AppLogic.create-box(); }
+                        enabled: !AppState.vm-action-busy && !AppState.session-active && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy && (AppState.vm-missing || !AppState.vm-running);
+                        loading: AppState.vm-action-busy && (AppState.active-action-kind == "create-vm" || AppState.active-action-kind == "start-vm");
+                        loading-text: AppState.vm-missing ? "Creating..." : "Starting...";
+                        clicked => {
+                            if (AppState.vm-missing) {
+                                AppLogic.create-box();
+                            } else {
+                                AppLogic.start-box();
+                            }
+                        }
                     }
                 }
 
@@ -797,8 +808,10 @@ export component HomeTab inherits VerticalLayout {
                     alignment: start;
                     ActionButton {
                         text: "Stop VM";
-                        variant: "secondary";
-                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && AppState.vm-running;
+                        variant: AppState.session-active ? "danger" : "secondary";
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy && (AppState.vm-running || AppState.session-active);
+                        loading: AppState.vm-action-busy && AppState.active-action-kind == "stop-vm";
+                        loading-text: "Stopping...";
                         clicked => { AppLogic.stop-box(); }
                     }
                 }
@@ -812,15 +825,26 @@ export component HomeTab inherits VerticalLayout {
                 if !AppState.boot-wait-active && AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
                     text: "Save Custom Image";
                     variant: "secondary";
-                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy;
+                    loading: AppState.vm-action-busy && AppState.active-action-kind == "bake-image";
+                    loading-text: "Saving Image...";
                     clicked => { AppLogic.bake-gcp-image(); }
                 }
 
                 ActionButton {
                     text: "Delete VM";
                     variant: "danger";
-                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && !AppState.vm-missing;
+                    enabled: !AppState.vm-action-busy && !AppState.session-active && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy && !AppState.vm-missing;
+                    loading: AppState.vm-action-busy && AppState.active-action-kind == "delete-vm";
+                    loading-text: "Deleting...";
                     clicked => { AppState.confirm-destroy-open = true; }
+                }
+
+                ActionButton {
+                    text: "Refresh";
+                    variant: "secondary";
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.refresh-status(); }
                 }
             }
         }
@@ -940,7 +964,7 @@ export component HomeTab inherits VerticalLayout {
                 text: "Play Own PC";
                 variant: "primary";
                 compact: true;
-                enabled: !AppState.busy && AppState.backend-ok && AppState.own-host != "";
+                enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.own-host != "";
                 clicked => { AppLogic.play-own-pc(); }
             }
 
@@ -948,7 +972,7 @@ export component HomeTab inherits VerticalLayout {
                 text: "Wake PC";
                 variant: "secondary";
                 compact: true;
-                enabled: !AppState.busy && AppState.backend-ok && AppState.own-host != "" && AppState.own-mac != "";
+                enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.own-host != "" && AppState.own-mac != "";
                 clicked => { AppLogic.wake-own-pc(); }
             }
 
@@ -1000,7 +1024,7 @@ export component HomeTab inherits VerticalLayout {
                 text: "Pair Own PC";
                 variant: "primary";
                 compact: true;
-                enabled: !AppState.busy && AppState.backend-ok && AppState.own-host != "" && AppState.own-pair-pin != "";
+                enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.own-host != "" && AppState.own-pair-pin != "";
                 clicked => { AppLogic.pair-own-pc(AppState.own-pair-pin); }
             }
         }
@@ -1147,7 +1171,7 @@ export component HomeTab inherits VerticalLayout {
                 text: "Open Moonlight";
                 variant: "secondary";
                 compact: true;
-                enabled: !AppState.busy && AppState.backend-ok;
+                enabled: !AppState.vm-action-busy && AppState.backend-ok;
                 clicked => { AppLogic.open-moonlight(); }
             }
 
@@ -1155,14 +1179,18 @@ export component HomeTab inherits VerticalLayout {
                 text: "Pair Sunshine";
                 variant: "primary";
                 compact: true;
-                enabled: !AppState.busy && AppState.backend-ok && AppState.pair-pin != "";
+                enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.pair-pin != "";
+                loading: AppState.vm-action-busy && AppState.active-action-kind == "pair-sunshine";
+                loading-text: "Pairing...";
                 clicked => { AppLogic.pair-sunshine(AppState.pair-pin); }
             }
 
             ActionButton {
-                text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
+                text: "Check Bootstrap";
                 compact: true;
-                enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
+                enabled: !AppState.checking-bootstrap && AppState.backend-ok;
+                loading: AppState.checking-bootstrap;
+                loading-text: "Checking...";
                 clicked => { AppLogic.check-bootstrap(); }
             }
         }

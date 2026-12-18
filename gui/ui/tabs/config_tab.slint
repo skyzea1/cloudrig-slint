@@ -931,17 +931,32 @@ export component ConfigTab inherits VerticalLayout {
 
                 HorizontalLayout {
                     alignment: space-between;
+                    spacing: 8px;
                     Text {
                         text: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
                         color: Theme.accent-sky;
                         font-size: Theme.font-xs;
                         font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
                     }
-                    Text {
-                        text: "\{AppState.dep-install-percent}%";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                        font-weight: 700;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Text {
+                            text: "\{AppState.dep-install-percent}%";
+                            color: Theme.accent-sky;
+                            font-size: Theme.font-xs;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        ActionButton {
+                            text: "Cancel";
+                            variant: "secondary";
+                            compact: true;
+                            clicked => { AppLogic.cancel-dep-install(); }
+                        }
                     }
                 }
 
@@ -1006,7 +1021,7 @@ export component ConfigTab inherits VerticalLayout {
                                 : (d.broken ? "Reinstall \{d.name}" : "Install (winget) \{d.name}");
                             variant: d.broken ? "primary" : "secondary";
                             compact: true;
-                            enabled: !AppState.busy && !AppState.dep-installing;
+                            enabled: !AppState.dep-installing;
                             clicked => { AppLogic.install-dep(d.winget-id, d.name, d.broken); }
                         }
                     }
@@ -1058,13 +1073,15 @@ export component ConfigSaveBar inherits Rectangle {
             ActionButton {
                 text: "Discard";
                 variant: "secondary";
-                enabled: !AppState.busy;
+                enabled: !AppState.saving-config;
                 clicked => { AppLogic.discard-unsaved-changes(); }
             }
             ActionButton {
                 text: "Save Changes";
                 variant: "primary";
-                enabled: !AppState.busy;
+                enabled: !AppState.saving-config && !(AppState.active-tab == 3 && AppState.safety-has-errors);
+                loading: AppState.saving-config;
+                loading-text: "Saving...";
                 clicked => { AppLogic.save-all-settings(); }
             }
         }

@@ -1,6 +1,7 @@
 package gcp
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
@@ -67,17 +69,81 @@ func accessTokenWithExpiry(ctx context.Context, credFile string) (string, time.T
 	return tok, time.Now().Add(15 * time.Minute), nil
 }
 
-func tokenFromGcloud(ctx context.Context) (string, error) {
+var runGcloudTokenFunc = func(ctx context.Context) (stdout, stderr string, err error) {
 	cmd := exec.CommandContext(ctx, toolpath.Command("gcloud"), "auth", "print-access-token")
-	out, err := cmd.Output()
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err = cmd.Run()
+	return outBuf.String(), errBuf.String(), err
+}
+
+func tokenFromGcloud(ctx context.Context) (string, error) {
+	stdout, stderr, err := runGcloudTokenFunc(ctx)
 	if err != nil {
-		return "", fmt.Errorf("gcp auth failed: set GCP_CREDENTIALS_FILE to a service account JSON key or run `gcloud auth login`: %w", err)
+		return "", classifyGcloudAuthError(stderr, err)
 	}
-	tok := strings.TrimSpace(string(out))
+	tok := strings.TrimSpace(stdout)
 	if tok == "" {
-		return "", fmt.Errorf("gcloud returned an empty access token; run `gcloud auth login`")
+		return "", diag.New(
+			diag.CodeGCPAuthMissing,
+			"gcloud returned an empty access token",
+			"Run `gcloud auth login` or set GCP_CREDENTIALS_FILE to a Service Account JSON key in Config.",
+			stderr,
+			nil,
+		)
 	}
 	return tok, nil
+}
+
+func classifyGcloudAuthError(stderr string, err error) *diag.DiagnosticError {
+	detail := strings.TrimSpace(stderr)
+	if detail == "" && err != nil {
+		detail = err.Error()
+	}
+	lower := strings.ToLower(detail)
+	switch {
+	case strings.Contains(lower, "invalid_grant") ||
+		strings.Contains(lower, "reauth") ||
+		strings.Contains(lower, "refresherror") ||
+		strings.Contains(lower, "expired") ||
+		strings.Contains(lower, "revoked"):
+		return diag.New(
+			diag.CodeGCPAuthExpired,
+			"GCP gcloud credentials have expired or been revoked",
+			"Run `gcloud auth login` to refresh your session, or set GCP_CREDENTIALS_FILE to a Service Account JSON key in Config.",
+			detail,
+			err,
+		)
+	case strings.Contains(lower, "invalid_client"):
+		return diag.New(
+			diag.CodeGCPAuthInvalidClient,
+			"GCP OAuth client credentials are invalid",
+			"Run `gcloud auth login` or configure GCP_CREDENTIALS_FILE with a valid Service Account JSON key in Config.",
+			detail,
+			err,
+		)
+	case strings.Contains(lower, "not logged in") ||
+		strings.Contains(lower, "no active account") ||
+		strings.Contains(lower, "do not currently have an active account") ||
+		strings.Contains(lower, "executable file not found") ||
+		strings.Contains(lower, "file does not exist"):
+		return diag.New(
+			diag.CodeGCPAuthMissing,
+			"No active GCP gcloud session found",
+			"Run `gcloud auth login` or set GCP_CREDENTIALS_FILE to a Service Account JSON key in Config.",
+			detail,
+			err,
+		)
+	default:
+		return diag.New(
+			diag.CodeGCPUnauthenticated,
+			"GCP authentication via gcloud failed",
+			"Run `gcloud auth login` or set GCP_CREDENTIALS_FILE to a Service Account JSON key in Config.",
+			detail,
+			err,
+		)
+	}
 }
 
 func tokenFromServiceAccount(ctx context.Context, path string) (string, time.Time, error) {
@@ -156,16 +222,64 @@ func tokenFromServiceAccount(ctx context.Context, path string) (string, time.Tim
 	}
 	var tr tokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil {
-		return "", time.Time{}, fmt.Errorf("decode GCP token response: %w", err)
+		if resp.StatusCode != http.StatusOK {
+			return "", time.Time{}, classifyOAuthTokenError(resp.StatusCode, "", "", string(body))
+		}
+		return "", time.Time{}, diag.New(
+			diag.CodeGCPUnauthenticated,
+			"GCP OAuth2 token response could not be decoded",
+			"Check your network/proxy and verify GCP_CREDENTIALS_FILE points to a valid Service Account JSON key.",
+			string(body),
+			err,
+		)
 	}
 	if resp.StatusCode != http.StatusOK || tr.AccessToken == "" {
-		return "", time.Time{}, fmt.Errorf("gcp OAuth2 error (%d): %s %s", resp.StatusCode, tr.Error, tr.ErrorDesc)
+		return "", time.Time{}, classifyOAuthTokenError(resp.StatusCode, tr.Error, tr.ErrorDesc, string(body))
 	}
 	ttl := 55 * time.Minute
 	if tr.ExpiresIn > 0 {
 		ttl = time.Duration(tr.ExpiresIn) * time.Second
 	}
 	return tr.AccessToken, now.Add(ttl), nil
+}
+
+func classifyOAuthTokenError(statusCode int, oauthErr, oauthDesc, rawBody string) *diag.DiagnosticError {
+	errCode := strings.TrimSpace(oauthErr)
+	errDesc := strings.TrimSpace(oauthDesc)
+	detail := strings.TrimSpace(errCode + " " + errDesc)
+	if detail == "" {
+		detail = rawBody
+	}
+	switch strings.ToLower(errCode) {
+	case "invalid_grant":
+		return diag.New(
+			diag.CodeGCPAuthExpired,
+			"GCP Service Account credentials rejected (invalid_grant)",
+			"Check your system clock, re-download a fresh Service Account JSON key in Config, or run `gcloud auth login`.",
+			detail,
+			nil,
+		)
+	case "invalid_client":
+		return diag.New(
+			diag.CodeGCPAuthInvalidClient,
+			"GCP OAuth client credentials are invalid (invalid_client)",
+			"Re-download a valid GCP Service Account JSON key and select it in Config.",
+			detail,
+			nil,
+		)
+	default:
+		summary := fmt.Sprintf("GCP OAuth2 token exchange failed (HTTP %d)", statusCode)
+		if errCode != "" {
+			summary = fmt.Sprintf("GCP OAuth2 token exchange failed (%s)", errCode)
+		}
+		return diag.New(
+			diag.CodeGCPUnauthenticated,
+			summary,
+			"Verify your GCP Service Account JSON key in Config or run `gcloud auth login`.",
+			detail,
+			nil,
+		)
+	}
 }
 
 func parsePrivateKey(pemStr string) (*rsa.PrivateKey, error) {
