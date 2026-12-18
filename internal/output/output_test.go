@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 )
 
 func TestOutHumanMode(t *testing.T) {
@@ -115,6 +117,233 @@ func TestOutNDJSONMatchesSharedFixture(t *testing.T) {
 		if !reflect.DeepEqual(gotObj, wantObj) {
 			t.Fatalf("line %d mismatch:\ngot:  %#v\nwant: %#v", i, gotObj, wantObj)
 		}
+	}
+}
+
+func TestOutFailDiagnosticErrorNDJSON(t *testing.T) {
+	var stderr bytes.Buffer
+	o := &Out{Stderr: &stderr, JSON: true}
+
+	longDetail := "raw\x00\x07 detail Bearer ya29.secret_token_value_12345 " + strings.Repeat("x", 800)
+	d := diag.New(
+		diag.CodeGCPQuotaExceeded,
+		"GCP GPU quota exceeded",
+		"Open Safety -> Check Live GPU Quotas.",
+		longDetail,
+		errors.New("underlying"),
+	)
+	o.Fail(d)
+
+	var parsed map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &parsed); err != nil {
+		t.Fatalf("invalid NDJSON: %v (%s)", err, stderr.String())
+	}
+	if parsed["t"] != "error" {
+		t.Fatalf("t = %v, want error", parsed["t"])
+	}
+	if parsed["text"] != "GCP GPU quota exceeded" {
+		t.Fatalf("text = %v, want summary", parsed["text"])
+	}
+	if parsed["code"] != diag.CodeGCPQuotaExceeded {
+		t.Fatalf("code = %v, want %s", parsed["code"], diag.CodeGCPQuotaExceeded)
+	}
+	if parsed["hint"] != "Open Safety -> Check Live GPU Quotas." {
+		t.Fatalf("hint = %v, want recovery hint", parsed["hint"])
+	}
+	detail, _ := parsed["detail"].(string)
+	if len(detail) == 0 || len(detail) > diag.MaxDetailBytes {
+		t.Fatalf("detail length = %d, want 1..%d", len(detail), diag.MaxDetailBytes)
+	}
+	if strings.Contains(detail, "ya29.secret_token_value_12345") {
+		t.Fatalf("detail leaked bearer token: %q", detail)
+	}
+	for _, r := range detail {
+		if r < 0x20 || r == 0x7f {
+			t.Fatalf("detail contained control char %U", r)
+		}
+	}
+}
+
+func TestOutFailPlainErrorOmitsOptionalFields(t *testing.T) {
+	var stderr bytes.Buffer
+	o := &Out{Stderr: &stderr, JSON: true}
+	o.Fail(errors.New("plain failure"))
+
+	var parsed map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &parsed); err != nil {
+		t.Fatalf("invalid NDJSON: %v", err)
+	}
+	for _, key := range []string{"code", "hint", "detail"} {
+		if _, exists := parsed[key]; exists {
+			t.Fatalf("plain error should omit %q, got %v", key, parsed)
+		}
+	}
+}
+
+func TestOutNDJSONv7ClassifiedErrorsAndWarnings(t *testing.T) {
+	cases := []struct {
+		name         string
+		emit         func(o *Out)
+		wantType     string
+		wantCode     string
+		wantCategory string
+		wantRecovery string
+		wantHintSub  string
+	}{
+		{
+			name: "expired GCP credentials via Fail",
+			emit: func(o *Out) {
+				o.Fail(errors.New("gcp auth failed: set GCP_CREDENTIALS_FILE to a service account JSON key or run `gcloud auth login`"))
+			},
+			wantType:     "error",
+			wantCode:     "GCP_AUTH_EXPIRED",
+			wantCategory: "auth",
+			wantRecovery: "refresh_gcp_auth",
+			wantHintSub:  "gcloud auth login",
+		},
+		{
+			name:         "broken aws.cmd python shim via Die",
+			emit:         func(o *Out) { o.Die("aws.cmd failed: ModuleNotFoundError: No module named 'awscli'") },
+			wantType:     "error",
+			wantCode:     "AWS_CLI_BROKEN",
+			wantCategory: "tool",
+			wantRecovery: "reinstall_aws_cli",
+			wantHintSub:  "AWS CLI v2",
+		},
+		{
+			name: "SSH connection failure via Fail",
+			emit: func(o *Out) {
+				o.Fail(errors.New("ssh to gamer@100.64.0.2 failed (VM may still be booting): Connection refused"))
+			},
+			wantType:     "error",
+			wantCode:     "SSH_CONNECT_FAILED",
+			wantCategory: "network",
+			wantRecovery: "check_bootstrap",
+			wantHintSub:  "Check Bootstrap",
+		},
+		{
+			name:         "Sunshine pairing rejection via Die",
+			emit:         func(o *Out) { o.Die("sunshine rejected PIN (401): unauthorized") },
+			wantType:     "error",
+			wantCode:     "SUNSHINE_PAIR_FAILED",
+			wantCategory: "pairing",
+			wantRecovery: "retry_pair",
+			wantHintSub:  "Sunshine pairing failed",
+		},
+		{
+			name: "GCP spot stockout with zones via Fail",
+			emit: func(o *Out) {
+				o.Fail(errors.New("ZONE_RESOURCE_POOL_EXHAUSTED across asia-southeast1-a, asia-southeast1-b"))
+			},
+			wantType:     "error",
+			wantCode:     "SPOT_STOCKOUT",
+			wantCategory: "capacity",
+			wantRecovery: "spot_stockout",
+			wantHintSub:  "asia-southeast1-a, asia-southeast1-b",
+		},
+		{
+			name: "GCP spot stockout with existing games disk preserves recovery details",
+			emit: func(o *Out) {
+				o.Fail(errors.New(`Spot capacity exhausted across asia-southeast1-c for n1-standard-4 + nvidia-tesla-t4 (ZONE_RESOURCE_POOL_EXHAUSTED): fallback to other zones was blocked to protect existing games disk "cloudrig-box-games" in asia-southeast1-c. Recovery options: (1) retry with --on-demand in asia-southeast1-c`))
+			},
+			wantType:     "error",
+			wantCode:     "SPOT_STOCKOUT",
+			wantCategory: "capacity",
+			wantRecovery: "spot_stockout",
+			wantHintSub:  "cloudrig-box-games",
+		},
+		{
+			name:         "GPU quota warning via Warn",
+			emit:         func(o *Out) { o.Warn("PREEMPTIBLE_NVIDIA_L4_GPUS quota limit is 0") },
+			wantType:     "warn",
+			wantCode:     "GPU_QUOTA_EXCEEDED",
+			wantCategory: "quota",
+			wantRecovery: "check_quota",
+			wantHintSub:  "Check Live GPU Quotas",
+		},
+		{
+			name:         "IAM 403 error via Fail",
+			emit:         func(o *Out) { o.Fail(errors.New("HTTP 403 AccessDenied: caller does not have permission")) },
+			wantType:     "error",
+			wantCode:     "CLOUD_IAM_DENIED",
+			wantCategory: "auth",
+			wantRecovery: "check_iam",
+			wantHintSub:  "Compute Admin",
+		},
+		{
+			name:         "Tailscale auth key via Warn",
+			emit:         func(o *Out) { o.Warn("Tailscale auth key has expired") },
+			wantType:     "warn",
+			wantCode:     "TAILSCALE_AUTH_EXPIRED",
+			wantCategory: "auth",
+			wantRecovery: "refresh_tailscale_key",
+			wantHintSub:  "Tailscale Auth Key",
+		},
+		{
+			name:         "Missing Moonlight via Die",
+			emit:         func(o *Out) { o.Die("Moonlight client not found on system") },
+			wantType:     "error",
+			wantCode:     "MOONLIGHT_NOT_FOUND",
+			wantCategory: "tool",
+			wantRecovery: "install_moonlight",
+			wantHintSub:  "Moonlight PC client",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			o := &Out{Stderr: &stderr, JSON: true}
+			tc.emit(o)
+
+			line := strings.TrimSpace(stderr.String())
+			var got event
+			if err := json.Unmarshal([]byte(line), &got); err != nil {
+				t.Fatalf("unmarshal NDJSON line %q: %v", line, err)
+			}
+			if got.Type != tc.wantType {
+				t.Errorf("t = %q, want %q", got.Type, tc.wantType)
+			}
+			if got.Text == "" {
+				t.Errorf("text must remain populated for v6 compatibility")
+			}
+			if got.Code != tc.wantCode {
+				t.Errorf("code = %q, want %q", got.Code, tc.wantCode)
+			}
+			if got.Category != tc.wantCategory {
+				t.Errorf("category = %q, want %q", got.Category, tc.wantCategory)
+			}
+			if got.Recovery != tc.wantRecovery {
+				t.Errorf("recovery = %q, want %q", got.Recovery, tc.wantRecovery)
+			}
+			if !strings.Contains(got.Hint, tc.wantHintSub) {
+				t.Errorf("hint = %q, want substring %q", got.Hint, tc.wantHintSub)
+			}
+		})
+	}
+}
+
+func TestOutRedactsSecretsInTextAndHint(t *testing.T) {
+	var stderr bytes.Buffer
+	o := &Out{Stderr: &stderr, JSON: true}
+
+	o.Fail(errors.New("timed out after 60s with SUNSHINE_PASS=SuperSecretPass999 Authorization: Bearer secret.jwt.token -----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBg\n-----END PRIVATE KEY-----"))
+
+	raw := stderr.String()
+	for _, forbidden := range []string{"SuperSecretPass999", "secret.jwt.token", "MIIEvAIBADANBg"} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("NDJSON error output leaked secret %q: %s", forbidden, raw)
+		}
+	}
+	var got event
+	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &got); err != nil {
+		t.Fatalf("unmarshal NDJSON: %v", err)
+	}
+	if got.Code != "ACTION_TIMEOUT" {
+		t.Fatalf("code = %q, want ACTION_TIMEOUT", got.Code)
+	}
+	if !strings.Contains(got.Text, "[REDACTED]") || !strings.Contains(got.Hint, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in text and hint; got text=%q hint=%q", got.Text, got.Hint)
 	}
 }
 
