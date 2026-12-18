@@ -55,7 +55,10 @@ func TestListInstancesMapsSpotFlag(t *testing.T) {
 		}`), nil
 	})
 
-	vms := listInstances(context.Background(), "ap-southeast-1")
+	vms, err := listInstances(context.Background(), "ap-southeast-1")
+	if err != nil {
+		t.Fatalf("listInstances unexpected error: %v", err)
+	}
 	if len(vms) != 2 {
 		t.Fatalf("expected 2 instances, got %d", len(vms))
 	}
@@ -422,8 +425,9 @@ func TestDiscoverOutputParity(t *testing.T) {
 	}
 
 	want := &DiscoveryResult{
-		Provider: "aws",
-		Regions:  []string{"ap-southeast-1", "eu-central-1", "us-west-2"},
+		Provider:   "aws",
+		SyncStatus: "ok",
+		Regions:    []string{"ap-southeast-1", "eu-central-1", "us-west-2"},
 		Presets: []MachineOption{
 			{
 				MachineType: "g4dn.xlarge",
@@ -485,7 +489,7 @@ func TestDiscoverOutputParity(t *testing.T) {
 
 func TestDiscoverDescribeRegionsErrorCancelsSiblings(t *testing.T) {
 	var cancelledCount atomic.Int32
-	siblingsStarted := make(chan struct{}, 3)
+	siblingsStarted := make(chan struct{}, 4)
 
 	stubDiscoverDeps(
 		t,
@@ -493,7 +497,7 @@ func TestDiscoverDescribeRegionsErrorCancelsSiblings(t *testing.T) {
 			cmd := subcommandFromArgs(args)
 			if cmd == "describe-regions" {
 				// Wait until sibling commands are in flight so we can observe cancellation.
-				for range 3 {
+				for range 4 {
 					select {
 					case <-siblingsStarted:
 					case <-time.After(2 * time.Second):
@@ -520,8 +524,8 @@ func TestDiscoverDescribeRegionsErrorCancelsSiblings(t *testing.T) {
 	env := &config.Env{Values: map[string]string{"AWS_REGION": "us-east-1"}}
 	res := Discover(context.Background(), env)
 
-	if cancelledCount.Load() != 3 {
-		t.Fatalf("expected 3 sibling commands to be cancelled, got %d", cancelledCount.Load())
+	if cancelledCount.Load() != 4 {
+		t.Fatalf("expected 4 sibling commands to be cancelled, got %d", cancelledCount.Load())
 	}
 	if res.Provider != "aws" {
 		t.Errorf("Provider = %q, want aws", res.Provider)
@@ -857,6 +861,141 @@ func TestNormalizeRFC3339AndInstanceStatusJSON(t *testing.T) {
 	}
 	if decoded["est_hourly_usd"] != 0.19 {
 		t.Fatalf("est_hourly_usd = %v, want 0.19", decoded["est_hourly_usd"])
+	}
+}
+
+func TestDiscoverListInstancesAndVolumesErrorPropagation(t *testing.T) {
+	stubFX(t, 4.45)
+
+	t.Run("partial when listInstances fails but regions and volumes succeed", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch args[1] {
+			case "describe-regions":
+				return []byte(`{"Regions":[{"RegionName":"ap-southeast-1"}]}`), nil
+			case "describe-instance-type-offerings":
+				return []byte(`{"InstanceTypeOfferings":[{"InstanceType":"g4dn.xlarge"}]}`), nil
+			case "describe-instance-types":
+				return []byte(`{"InstanceTypes":[{"InstanceType":"g4dn.xlarge","VCpuInfo":{"DefaultVCpus":4},"MemoryInfo":{"SizeInMiB":16384},"GpuInfo":{"Gpus":[{"Name":"T4","Manufacturer":"NVIDIA","Count":1,"MemoryInfo":{"SizeInMiB":16384}}]}}]}`), nil
+			case "describe-spot-price-history":
+				return []byte(`{"SpotPriceHistory":[{"InstanceType":"g4dn.xlarge","SpotPrice":"0.16"}]}`), nil
+			case "get-products":
+				return []byte(`{"PriceList":[]}`), nil
+			case "describe-instances":
+				return nil, errors.New("AccessDenied: ec2:DescribeInstances")
+			case "describe-volumes":
+				return []byte(`{"Volumes":[{"VolumeId":"vol-123","Size":100,"VolumeType":"gp3","State":"in-use"}]}`), nil
+			default:
+				return nil, errors.New("unexpected aws command: " + args[1])
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+		res := Discover(context.Background(), env)
+		if res.SyncStatus != "partial" {
+			t.Fatalf("SyncStatus = %q, want %q", res.SyncStatus, "partial")
+		}
+		if res.FatalError != "" {
+			t.Fatalf("FatalError = %q, want empty for partial sync", res.FatalError)
+		}
+		if len(res.Disks) != 1 || res.Disks[0].Name != "vol-123" {
+			t.Fatalf("expected valid disks to be preserved on partial sync, got %+v", res.Disks)
+		}
+		foundInstWarn := false
+		for _, w := range res.Warnings {
+			if w == "instances: AccessDenied: ec2:DescribeInstances" {
+				foundInstWarn = true
+			}
+		}
+		if !foundInstWarn {
+			t.Fatalf("expected instances warning, got %v", res.Warnings)
+		}
+	})
+
+	t.Run("failed when describe-regions fails", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return nil, errors.New("ExpiredToken: security token included in the request is expired")
+		})
+
+		env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+		res := Discover(context.Background(), env)
+		if res.SyncStatus != "failed" {
+			t.Fatalf("SyncStatus = %q, want %q", res.SyncStatus, "failed")
+		}
+		if res.FatalError == "" {
+			t.Fatalf("expected FatalError to be populated when describe-regions fails")
+		}
+	})
+
+	t.Run("failed when instances, volumes, and presets all fail", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch args[1] {
+			case "describe-regions":
+				return []byte(`{"Regions":[{"RegionName":"ap-southeast-1"}]}`), nil
+			default:
+				return nil, errors.New("UnauthorizedOperation")
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+		res := Discover(context.Background(), env)
+		if res.SyncStatus != "failed" {
+			t.Fatalf("SyncStatus = %q, want %q", res.SyncStatus, "failed")
+		}
+		if res.FatalError == "" {
+			t.Fatalf("expected FatalError to be populated")
+		}
+	})
+}
+
+func TestListVolumesPopulatesAttachedTo(t *testing.T) {
+	stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{
+			"Volumes": [
+				{
+					"VolumeId": "vol-111",
+					"Size": 100,
+					"VolumeType": "gp3",
+					"State": "in-use",
+					"Attachments": [
+						{"InstanceId": "i-old", "State": "detached"},
+						{"InstanceId": "i-0abc1234567890def", "State": "attached"}
+					]
+				},
+				{
+					"VolumeId": "vol-222",
+					"Size": 250,
+					"VolumeType": "gp2",
+					"State": "available",
+					"Attachments": []
+				}
+			]
+		}`), nil
+	})
+
+	disks, err := listVolumes(context.Background(), "ap-southeast-1")
+	if err != nil {
+		t.Fatalf("listVolumes failed: %v", err)
+	}
+	if len(disks) != 2 {
+		t.Fatalf("expected 2 volumes, got %d", len(disks))
+	}
+	if disks[0].AttachedTo != "i-0abc1234567890def" {
+		t.Fatalf("disks[0].AttachedTo = %q, want i-0abc1234567890def", disks[0].AttachedTo)
+	}
+	if disks[1].AttachedTo != "" {
+		t.Fatalf("disks[1].AttachedTo = %q, want empty", disks[1].AttachedTo)
+	}
+
+	raw, err := json.Marshal(disks[1])
+	if err != nil {
+		t.Fatalf("json.Marshal(unattached) failed: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if _, ok := decoded["attached_to"]; ok {
+		t.Fatalf("expected attached_to to be omitted when empty, got %s", string(raw))
 	}
 }
 
