@@ -1,5 +1,6 @@
 {
   "provider": "aws",
+  "sync_status": "",
   "regions": [
     "ap-southeast-1",
     "us-east-1"

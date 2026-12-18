@@ -1,5 +1,5 @@
 {
-  "events_version": 6,
+  "events_version": 7,
   "global_flags": [
     {
       "name": "--json",
@@ -103,6 +103,31 @@
           "description": "Warning message text"
         },
         {
+          "name": "code",
+          "type": "string",
+          "description": "Stable machine-readable diagnostic code"
+        },
+        {
+          "name": "category",
+          "type": "string",
+          "description": "High-level failure domain"
+        },
+        {
+          "name": "hint",
+          "type": "string",
+          "description": "Actionable, secret-redacted recovery guidance"
+        },
+        {
+          "name": "recovery",
+          "type": "string",
+          "description": "Structured recovery strategy identifier"
+        },
+        {
+          "name": "detail",
+          "type": "string",
+          "description": "Optional bounded diagnostic detail"
+        },
+        {
           "name": "ts",
           "type": "string",
           "required": true,
@@ -125,6 +150,31 @@
           "type": "string",
           "required": true,
           "description": "Error message text"
+        },
+        {
+          "name": "code",
+          "type": "string",
+          "description": "Stable machine-readable diagnostic code"
+        },
+        {
+          "name": "category",
+          "type": "string",
+          "description": "High-level failure domain"
+        },
+        {
+          "name": "hint",
+          "type": "string",
+          "description": "Actionable, secret-redacted recovery guidance"
+        },
+        {
+          "name": "recovery",
+          "type": "string",
+          "description": "Structured recovery strategy identifier"
+        },
+        {
+          "name": "detail",
+          "type": "string",
+          "description": "Optional bounded diagnostic detail"
         },
         {
           "name": "ts",
@@ -164,7 +214,7 @@
       "path": [
         "gcp"
       ],
-      "summary": "GCP Compute Engine Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, machines, regions, quota",
+      "summary": "GCP Compute Engine Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, machines, regions, quota, spend",
       "json": true,
       "subcommands": [
         {
@@ -202,6 +252,15 @@
           "summary": "Check live GCP global and regional GPU quotas",
           "json": true,
           "output_type": "gcp.QuotaReport"
+        },
+        {
+          "path": [
+            "gcp",
+            "spend"
+          ],
+          "summary": "Estimate GCP month-to-date compute and persistent storage spend from the local ledger",
+          "json": true,
+          "output_type": "ledger.SpendReport"
         },
         {
           "path": [
@@ -267,6 +326,11 @@
               "name": "--zone",
               "value_type": "string",
               "description": "Target GCP zone override"
+            },
+            {
+              "name": "--override-budget",
+              "value_type": "bool",
+              "description": "Bypass monthly spend budget cap enforcement for this start/open invocation"
             }
           ]
         },
@@ -287,6 +351,11 @@
               "name": "--zone",
               "value_type": "string",
               "description": "Target GCP zone override"
+            },
+            {
+              "name": "--override-budget",
+              "value_type": "bool",
+              "description": "Bypass monthly spend budget cap enforcement for this start/open invocation"
             }
           ]
         },
@@ -690,6 +759,11 @@
               "name": "--instance-id",
               "value_type": "string",
               "description": "Target AWS EC2 instance ID override"
+            },
+            {
+              "name": "--override-budget",
+              "value_type": "bool",
+              "description": "Bypass monthly spend budget cap enforcement for this start/open invocation"
             }
           ]
         },
@@ -705,6 +779,11 @@
               "name": "--instance-id",
               "value_type": "string",
               "description": "Target AWS EC2 instance ID override"
+            },
+            {
+              "name": "--override-budget",
+              "value_type": "bool",
+              "description": "Bypass monthly spend budget cap enforcement for this start/open invocation"
             }
           ]
         },
@@ -1358,5 +1437,47 @@
       "summary": "show available commands",
       "json": false
     }
-  ]
+  ],
+  "error_schema": {
+    "events": [
+      "error",
+      "warn"
+    ],
+    "categories": [
+      "capacity",
+      "quota",
+      "auth",
+      "tool",
+      "network",
+      "pairing",
+      "bootstrap",
+      "timeout"
+    ],
+    "fields": [
+      {
+        "name": "code",
+        "type": "string",
+        "optional": true,
+        "description": "Stable machine-readable error code (e.g. GCP_AUTH_EXPIRED, SPOT_STOCKOUT, SSH_CONNECT_FAILED)."
+      },
+      {
+        "name": "category",
+        "type": "string",
+        "optional": true,
+        "description": "High-level failure domain such as auth, capacity, quota, tool, network, pairing, bootstrap, or timeout."
+      },
+      {
+        "name": "hint",
+        "type": "string",
+        "optional": true,
+        "description": "Actionable, secret-redacted recovery guidance suitable for display in CLI or GUI hint banners."
+      },
+      {
+        "name": "recovery",
+        "type": "string",
+        "optional": true,
+        "description": "Structured recovery strategy identifier (e.g. spot_stockout, refresh_gcp_auth, check_bootstrap, retry_pair)."
+      }
+    ]
+  }
 }

@@ -1502,11 +1502,18 @@ func TestSummarizeDepFailureStreamRuntime(t *testing.T) {
 			want: "gcloud failed health check: fatal: corrupted SDK installation",
 		},
 		{
-			name: "falls back to error when output empty",
+			name: "classifies deadline exceeded when output empty",
 			tool: "ssh",
 			raw:  "   \n\t\n",
 			err:  errors.New("context deadline exceeded"),
-			want: "ssh failed health check: context deadline exceeded",
+			want: "ssh health check timed out — binary may be hung or awaiting interactive input",
+		},
+		{
+			name: "falls back to error when output empty",
+			tool: "ssh",
+			raw:  "   \n\t\n",
+			err:  errors.New("exit status 2"),
+			want: "ssh failed health check: exit status 2",
 		},
 	}
 

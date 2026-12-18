@@ -58,6 +58,7 @@ fn golden_contract_manifest_covers_all_gui_commands_and_flags() {
         (&["gcp", "discover"], &[], true),
         (&["aws", "discover"], &[], true),
         (&["gcp", "quota"], &[], true),
+        (&["gcp", "spend"], &[], true),
         (&["aws", "quota"], &[], true),
         (&["aws", "spend"], &[], true),
         (
@@ -75,10 +76,26 @@ fn golden_contract_manifest_covers_all_gui_commands_and_flags() {
         // gui/src/controller.rs
         (&["gcp", "create"], &["--on-demand"], true),
         (&["aws", "create"], &["--on-demand"], true),
-        (&["gcp", "start"], &["--name", "--zone"], true),
-        (&["aws", "start"], &["--instance-id"], true),
-        (&["gcp", "open"], &["--name", "--zone"], true),
-        (&["aws", "open"], &["--instance-id"], true),
+        (
+            &["gcp", "start"],
+            &["--name", "--zone", "--override-budget"],
+            true,
+        ),
+        (
+            &["aws", "start"],
+            &["--instance-id", "--override-budget"],
+            true,
+        ),
+        (
+            &["gcp", "open"],
+            &["--name", "--zone", "--override-budget"],
+            true,
+        ),
+        (
+            &["aws", "open"],
+            &["--instance-id", "--override-budget"],
+            true,
+        ),
         (&["gcp", "stop"], &["--name", "--zone"], true),
         (&["aws", "stop"], &["--instance-id"], true),
         (

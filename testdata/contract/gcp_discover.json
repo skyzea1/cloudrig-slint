@@ -1,5 +1,6 @@
 {
   "provider": "gcp",
+  "sync_status": "",
   "projects": [
     "demo-proj"
   ],

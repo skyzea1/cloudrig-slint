@@ -5,7 +5,55 @@ package contract
 import "encoding/json"
 
 // EventsVersion is the NDJSON event stream version on stderr.
-const EventsVersion = 6
+const EventsVersion = 7
+
+// ErrorField describes one structured NDJSON v7 error metadata field.
+type ErrorField struct {
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	Optional    bool   `json:"optional"`
+	Description string `json:"description"`
+}
+
+// ErrorEnvelopeSchema documents the structured error metadata fields emitted
+// on NDJSON v7 `error` and `warn` events.
+type ErrorEnvelopeSchema struct {
+	Events     []string     `json:"events"`
+	Categories []string     `json:"categories"`
+	Fields     []ErrorField `json:"fields"`
+}
+
+// ErrorSchema describes the NDJSON v7 structured error envelope fields.
+var ErrorSchema = ErrorEnvelopeSchema{
+	Events:     []string{"error", "warn"},
+	Categories: []string{"capacity", "quota", "auth", "tool", "network", "pairing", "bootstrap", "timeout"},
+	Fields: []ErrorField{
+		{
+			Name:        "code",
+			Type:        "string",
+			Optional:    true,
+			Description: "Stable machine-readable error code (e.g. GCP_AUTH_EXPIRED, SPOT_STOCKOUT, SSH_CONNECT_FAILED).",
+		},
+		{
+			Name:        "category",
+			Type:        "string",
+			Optional:    true,
+			Description: "High-level failure domain such as auth, capacity, quota, tool, network, pairing, bootstrap, or timeout.",
+		},
+		{
+			Name:        "hint",
+			Type:        "string",
+			Optional:    true,
+			Description: "Actionable, secret-redacted recovery guidance suitable for display in CLI or GUI hint banners.",
+		},
+		{
+			Name:        "recovery",
+			Type:        "string",
+			Optional:    true,
+			Description: "Structured recovery strategy identifier (e.g. spot_stockout, refresh_gcp_auth, check_bootstrap, retry_pair).",
+		},
+	},
+}
 
 // Flag describes a CLI flag accepted globally or by a specific command.
 type Flag struct {
@@ -52,10 +100,11 @@ type Command struct {
 
 // Payload is the serialized contract emitted by `cloudrig --contract`.
 type Payload struct {
-	EventsVersion int           `json:"events_version"`
-	GlobalFlags   []Flag        `json:"global_flags"`
-	Events        []EventSchema `json:"events"`
-	Commands      []Command     `json:"commands"`
+	EventsVersion int                 `json:"events_version"`
+	GlobalFlags   []Flag              `json:"global_flags"`
+	Events        []EventSchema       `json:"events"`
+	Commands      []Command           `json:"commands"`
+	ErrorSchema   ErrorEnvelopeSchema `json:"error_schema"`
 }
 
 var (
@@ -116,6 +165,11 @@ var (
 		ValueType:   "bool",
 		Description: "Sync Layer 2 watchdog idle and max-session limits to cloud instance metadata",
 	}
+	flagOverrideBudget = Flag{
+		Name:        "--override-budget",
+		ValueType:   "bool",
+		Description: "Bypass monthly spend budget cap enforcement for this start/open invocation",
+	}
 )
 
 // GlobalFlags lists flags parsed before command dispatch in cmd/cloudrig/main.go.
@@ -171,6 +225,11 @@ var EventSchemas = []EventSchema{
 		Fields: []EventField{
 			{Name: "t", Type: "string", Required: true, Description: "Event type ('warn')"},
 			{Name: "text", Type: "string", Required: true, Description: "Warning message text"},
+			{Name: "code", Type: "string", Required: false, Description: "Stable machine-readable diagnostic code"},
+			{Name: "category", Type: "string", Required: false, Description: "High-level failure domain"},
+			{Name: "hint", Type: "string", Required: false, Description: "Actionable, secret-redacted recovery guidance"},
+			{Name: "recovery", Type: "string", Required: false, Description: "Structured recovery strategy identifier"},
+			{Name: "detail", Type: "string", Required: false, Description: "Optional bounded diagnostic detail"},
 			{Name: "ts", Type: "string", Required: true, Description: "UTC RFC3339 timestamp"},
 		},
 	},
@@ -180,6 +239,11 @@ var EventSchemas = []EventSchema{
 		Fields: []EventField{
 			{Name: "t", Type: "string", Required: true, Description: "Event type ('error')"},
 			{Name: "text", Type: "string", Required: true, Description: "Error message text"},
+			{Name: "code", Type: "string", Required: false, Description: "Stable machine-readable diagnostic code"},
+			{Name: "category", Type: "string", Required: false, Description: "High-level failure domain"},
+			{Name: "hint", Type: "string", Required: false, Description: "Actionable, secret-redacted recovery guidance"},
+			{Name: "recovery", Type: "string", Required: false, Description: "Structured recovery strategy identifier"},
+			{Name: "detail", Type: "string", Required: false, Description: "Optional bounded diagnostic detail"},
 			{Name: "ts", Type: "string", Required: true, Description: "UTC RFC3339 timestamp"},
 		},
 	},
@@ -199,7 +263,7 @@ var EventSchemas = []EventSchema{
 var Registry = []Command{
 	{
 		Path:    []string{"gcp"},
-		Summary: "GCP Compute Engine Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, machines, regions, quota",
+		Summary: "GCP Compute Engine Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, machines, regions, quota, spend",
 		JSON:    true,
 		Subcommands: []Command{
 			{
@@ -227,6 +291,12 @@ var Registry = []Command{
 				OutputType: "gcp.QuotaReport",
 			},
 			{
+				Path:       []string{"gcp", "spend"},
+				Summary:    "Estimate GCP month-to-date compute and persistent storage spend from the local ledger",
+				JSON:       true,
+				OutputType: "ledger.SpendReport",
+			},
+			{
 				Path:    []string{"gcp", "test"},
 				Summary: "Test GCP authentication and configured zone/region",
 				JSON:    true,
@@ -249,13 +319,13 @@ var Registry = []Command{
 				Path:    []string{"gcp", "start"},
 				Summary: "Start a stopped GCP GPU VM",
 				JSON:    true,
-				Flags:   []Flag{flagName, flagZone},
+				Flags:   []Flag{flagName, flagZone, flagOverrideBudget},
 			},
 			{
 				Path:    []string{"gcp", "open"},
 				Summary: "Start the GCP GPU VM if stopped and launch Moonlight",
 				JSON:    true,
-				Flags:   []Flag{flagName, flagZone},
+				Flags:   []Flag{flagName, flagZone, flagOverrideBudget},
 			},
 			{
 				Path:    []string{"gcp", "stop"},
@@ -417,13 +487,13 @@ var Registry = []Command{
 				Path:    []string{"aws", "start"},
 				Summary: "Start a stopped AWS EC2 GPU instance",
 				JSON:    true,
-				Flags:   []Flag{flagInstanceID},
+				Flags:   []Flag{flagInstanceID, flagOverrideBudget},
 			},
 			{
 				Path:    []string{"aws", "open"},
 				Summary: "Start the AWS EC2 GPU instance if stopped and launch Moonlight",
 				JSON:    true,
-				Flags:   []Flag{flagInstanceID},
+				Flags:   []Flag{flagInstanceID, flagOverrideBudget},
 			},
 			{
 				Path:    []string{"aws", "stop"},
@@ -704,6 +774,7 @@ func Current() Payload {
 		GlobalFlags:   GlobalFlags,
 		Events:        EventSchemas,
 		Commands:      Registry,
+		ErrorSchema:   ErrorSchema,
 	}
 }
 

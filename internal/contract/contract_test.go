@@ -64,8 +64,8 @@ func marshalPrintJSON(t *testing.T, v any) []byte {
 }
 
 func TestContractMetadataIntegrity(t *testing.T) {
-	if contract.EventsVersion != 6 {
-		t.Fatalf("EventsVersion = %d, want 6", contract.EventsVersion)
+	if contract.EventsVersion != 7 {
+		t.Fatalf("EventsVersion = %d, want 7", contract.EventsVersion)
 	}
 
 	raw, err := contract.JSON()
@@ -79,6 +79,18 @@ func TestContractMetadataIntegrity(t *testing.T) {
 	}
 	if payload.EventsVersion != contract.EventsVersion {
 		t.Fatalf("payload.EventsVersion = %d, want %d", payload.EventsVersion, contract.EventsVersion)
+	}
+	if len(payload.ErrorSchema.Fields) < 4 {
+		t.Fatalf("error_schema.fields missing or incomplete: %+v", payload.ErrorSchema.Fields)
+	}
+	seenErrFields := map[string]bool{}
+	for _, f := range payload.ErrorSchema.Fields {
+		seenErrFields[f.Name] = true
+	}
+	for _, want := range []string{"code", "category", "hint", "recovery"} {
+		if !seenErrFields[want] {
+			t.Fatalf("error_schema.fields missing %q; got %v", want, seenErrFields)
+		}
 	}
 	if len(payload.Commands) != 16 {
 		t.Fatalf("expected 16 top-level commands, got %d", len(payload.Commands))
