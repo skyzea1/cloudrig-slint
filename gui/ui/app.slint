@@ -188,7 +188,7 @@ component CloseSessionModal inherits Rectangle {
     y: 0;
     width: 100%;
     height: 100%;
-    background: #000000aa;
+    background: Theme.overlay-scrim;
 
     init => {
         keep-btn.focus-button();
@@ -484,7 +484,6 @@ export component AppWindow inherits Window {
                             color: Theme.text-muted;
                             font-size: Theme.font-xs;
                             font-weight: 700;
-                            letter-spacing: 0.6px;
                             wrap: word-wrap;
                         }
                         Text {
@@ -632,8 +631,8 @@ export component AppWindow inherits Window {
                 if root.compact-layout : VerticalLayout {
                     padding-left: Theme.space-sm;
                     padding-right: Theme.space-sm;
-                    padding-top: 8px;
-                    padding-bottom: 8px;
+                    padding-top: Theme.space-sm;
+                    padding-bottom: Theme.space-sm;
                     spacing: Theme.space-xs;
 
                     HorizontalLayout {
@@ -641,33 +640,25 @@ export component AppWindow inherits Window {
                         alignment: space-between;
 
                         ActionButton {
-                            text: AppState.sidebar-drawer-open ? "✕ Menu" : "☰ Menu";
+                            text: AppState.sidebar-drawer-open ? "Close Menu" : "Menu";
                             accessible-name: AppState.sidebar-drawer-open ? "Close navigation menu" : "Open navigation menu";
                             variant: AppState.sidebar-drawer-open ? "primary" : "secondary";
                             compact: true;
                             clicked => { AppState.sidebar-drawer-open = !AppState.sidebar-drawer-open; }
                         }
 
-                        Rectangle {
-                            background: Theme.bg-input;
-                            border-color: Theme.border-subtle;
-                            border-width: 1px;
-                            border-radius: Theme.radius-sm;
+                        SegmentedBar {
+                            label: "Cloud provider";
                             min-height: 34px;
-
-                            HorizontalLayout {
-                                padding: 2px;
-                                spacing: 2px;
-                                SegmentedOption {
-                                    text: "GCP";
-                                    active: AppState.provider-index == 0;
-                                    clicked => { AppLogic.select-provider(0); }
-                                }
-                                SegmentedOption {
-                                    text: "AWS";
-                                    active: AppState.provider-index == 1;
-                                    clicked => { AppLogic.select-provider(1); }
-                                }
+                            SegmentedOption {
+                                text: "GCP";
+                                active: AppState.provider-index == 0;
+                                clicked => { AppLogic.select-provider(0); }
+                            }
+                            SegmentedOption {
+                                text: "AWS";
+                                active: AppState.provider-index == 1;
+                                clicked => { AppLogic.select-provider(1); }
                             }
                         }
                     }
@@ -688,26 +679,18 @@ export component AppWindow inherits Window {
                                 clicked => { root.cycle-text-scale(); }
                             }
 
-                            Rectangle {
-                                background: Theme.bg-input;
-                                border-color: Theme.border-subtle;
-                                border-width: 1px;
-                                border-radius: Theme.radius-sm;
+                            SegmentedBar {
+                                label: "Display currency";
                                 min-height: 34px;
-
-                                HorizontalLayout {
-                                    padding: 2px;
-                                    spacing: 2px;
-                                    SegmentedOption {
-                                        text: "RM";
-                                        active: AppState.currency-index == 0;
-                                        clicked => { AppLogic.select-currency(0); }
-                                    }
-                                    SegmentedOption {
-                                        text: "USD";
-                                        active: AppState.currency-index == 1;
-                                        clicked => { AppLogic.select-currency(1); }
-                                    }
+                                SegmentedOption {
+                                    text: "RM";
+                                    active: AppState.currency-index == 0;
+                                    clicked => { AppLogic.select-currency(0); }
+                                }
+                                SegmentedOption {
+                                    text: "USD";
+                                    active: AppState.currency-index == 1;
+                                    clicked => { AppLogic.select-currency(1); }
                                 }
                             }
                         }
@@ -767,8 +750,8 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     padding-left: Theme.space-lg;
                     padding-right: Theme.space-lg;
-                    padding-top: 6px;
-                    padding-bottom: 6px;
+                    padding-top: Theme.space-sm;
+                    padding-bottom: Theme.space-sm;
                     spacing: Theme.space-sm;
 
                     VerticalLayout {
@@ -842,7 +825,7 @@ export component AppWindow inherits Window {
                         text: "\{AppState.session-target}:47989";
                         color: Theme.accent-green;
                         font-size: Theme.font-xs;
-                        font-family: "Consolas";
+                        font-family: Theme.font-mono;
                         font-weight: 600;
                         vertical-alignment: center;
                     }
@@ -870,7 +853,7 @@ export component AppWindow inherits Window {
                     actions-enabled: !AppState.vm-action-busy && AppState.backend-ok;
                     show-alert-icon: true;
                     accent: AppState.error-hint-severity == "warn" ? Theme.accent-amber : Theme.accent-red;
-                    text-color: AppState.error-hint-severity == "warn" ? Theme.accent-amber : #FFDAD6;
+                    text-color: AppState.error-hint-severity == "warn" ? Theme.accent-amber : Theme.text-on-danger;
                     bg: AppState.error-hint-severity == "warn" ? Theme.accent-amber-soft : Theme.accent-red-soft;
                     secondary-action-clicked => {
                         AppLogic.invoke-error-recovery(AppState.error-hint-secondary-action);
@@ -1032,7 +1015,7 @@ export component AppWindow inherits Window {
                             }
 
                             drawer-close-btn := ActionButton {
-                                text: "✕";
+                                text: "X";
                                 accessible-name: "Close navigation menu";
                                 variant: "ghost";
                                 compact: true;
@@ -1124,7 +1107,6 @@ export component AppWindow inherits Window {
                                     color: Theme.text-muted;
                                     font-size: Theme.font-xs;
                                     font-weight: 700;
-                                    letter-spacing: 0.6px;
                                     wrap: word-wrap;
                                 }
                                 Text {
@@ -1283,7 +1265,6 @@ export component AppWindow inherits Window {
                                         color: Theme.accent-sky;
                                         font-size: Theme.font-xs;
                                         font-weight: 700;
-                                        letter-spacing: 0.6px;
                                     }
 
                                     Text {
@@ -1471,7 +1452,6 @@ export component AppWindow inherits Window {
                                         color: AppState.storage-modal-mode == "restore-snapshot" ? Theme.accent-sky : Theme.accent-red;
                                         font-size: Theme.font-xs;
                                         font-weight: 700;
-                                        letter-spacing: 0.6px;
                                     }
 
                                     Text {
@@ -1590,7 +1570,7 @@ export component AppWindow inherits Window {
         Rectangle {
             width: 100%;
             height: 100%;
-            background: #020617cc;
+            background: Theme.overlay-scrim;
 
             TouchArea { }
 
@@ -1605,8 +1585,6 @@ export component AppWindow inherits Window {
                         border-color: Theme.accent-amber;
                         border-width: 1px;
                         border-radius: Theme.radius-lg;
-                        drop-shadow-blur: 24px;
-                        drop-shadow-color: #000000aa;
 
                         VerticalLayout {
                             padding: Theme.space-lg;

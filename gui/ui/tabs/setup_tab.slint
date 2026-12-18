@@ -19,7 +19,7 @@ export component SetupTab inherits VerticalLayout {
             spacing: Theme.space-md;
 
             VerticalLayout {
-                spacing: 4px;
+                spacing: Theme.space-xs;
                 horizontal-stretch: 1;
 
                 HorizontalLayout {
@@ -33,7 +33,7 @@ export component SetupTab inherits VerticalLayout {
 
                     StatusPill {
                         text: AppState.setup-remaining-count == 0
-                            ? "✓ All Ready"
+                            ? "All Ready"
                             : (AppState.setup-remaining-count == 1
                                 ? "1 Step Remaining"
                                 : "\{AppState.setup-remaining-count} Steps Remaining");
@@ -63,7 +63,7 @@ export component SetupTab inherits VerticalLayout {
                     ProgressBar {
                         width: 140px;
                         height: 8px;
-                        border-radius: 4px;
+                        border-radius: Theme.radius-xs;
                         border-color: Theme.border-subtle;
                         border-width: 1px;
                         progress: root.completed-steps / 3.0;
@@ -133,7 +133,7 @@ export component SetupTab inherits VerticalLayout {
 
             HorizontalLayout {
                 alignment: space-between;
-                spacing: 8px;
+                spacing: Theme.space-sm;
                 LiveStatusText {
                     text: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
                     text-color: Theme.accent-sky;
@@ -146,7 +146,7 @@ export component SetupTab inherits VerticalLayout {
                     live-region: AccessibleLiveness.polite;
                 }
                 HorizontalLayout {
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: end;
                     Text {
                         text: "\{AppState.dep-install-percent}%";
@@ -272,7 +272,7 @@ export component SetupTab inherits VerticalLayout {
             HorizontalLayout {
                 spacing: Theme.space-sm;
                 if AppState.provider-index == 0 && AppState.gcp-dirty : StatusPill {
-                    text: "● Unsaved";
+                    text: "Unsaved";
                     accent: Theme.accent-amber;
                     bg: Theme.accent-amber-soft;
                 }
@@ -280,8 +280,8 @@ export component SetupTab inherits VerticalLayout {
                     text: !AppState.cloud-auth-ready
                         ? "Needs Setup"
                         : (AppState.cloud-auth-source != ""
-                            ? "✓ Configured · \{AppState.cloud-auth-source}"
-                            : "✓ Configured");
+                            ? "Configured · \{AppState.cloud-auth-source}"
+                            : "Configured");
                     accent: AppState.cloud-auth-ready ? Theme.accent-green : Theme.accent-amber;
                     bg: AppState.cloud-auth-ready ? Theme.accent-green-soft : Theme.accent-amber-soft;
                 }
@@ -388,7 +388,7 @@ export component SetupTab inherits VerticalLayout {
 
             StatusPill {
                 text: AppState.tailscale-auth-key != AppState.saved-tailscale-auth-key ? "Unsaved"
-                    : AppState.saved-tailscale-auth-key != "" ? "✓ Saved"
+                    : AppState.saved-tailscale-auth-key != "" ? "Saved"
                     : "Missing";
                 accent: (AppState.tailscale-auth-key == AppState.saved-tailscale-auth-key && AppState.saved-tailscale-auth-key != "")
                     ? Theme.accent-green

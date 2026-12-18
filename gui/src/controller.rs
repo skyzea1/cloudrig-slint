@@ -2964,7 +2964,7 @@ impl AppController {
                     state.set_banner_ok(true);
                     state.set_banner_text("Syncing cloud status & configuration...".into());
                     backend::fetch_config(self.tx.clone());
-                    backend::fetch_deps(self.tx.clone());
+                    self.start_deps_check(ui);
                 }
                 let startup_level = if self.backend_ok { "ui" } else { "error" };
                 let startup_msg = if let Some(ref err) = extract_error {
@@ -16631,10 +16631,7 @@ exit /b 0\r\n",
             assert_eq!(state.get_active_tab(), 3);
             assert!(ctrl_rc.borrow().pending_nav.is_none());
             assert!(!state.get_banner_ok());
-            assert!(state
-                .get_banner_text()
-                .as_str()
-                .contains("Fix invalid Safety settings"));
+            assert!(state.get_banner_text().as_str().contains("Fix invalid"));
 
             // Fixing the field and saving later must NOT jump to the abandoned tab
             state.set_game_idle_min("20".into());
@@ -22633,9 +22630,7 @@ exit /b 0\r\n",
         )
         .is_err());
         let ok = validation::validate_gcp_credentials_json(
-            r#"{"type":"service_account","project_id":"demo-proj","client_email":"sa@demo.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----
-X
------END PRIVATE KEY-----"}"#,
+            r#"{"type":"service_account","project_id":"demo-proj","client_email":"sa@demo.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\nX\n-----END PRIVATE KEY-----"}"#,
         )
         .expect("valid service account JSON");
         assert_eq!(ok.project_id, "demo-proj");

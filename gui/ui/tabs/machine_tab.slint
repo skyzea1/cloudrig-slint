@@ -49,18 +49,39 @@ export component MachineTab inherits VerticalLayout {
         }
 
         // 4-Stage Wizard Stepper Bar (clickable like GCP Compute Engine left-nav / stepper)
-        if !AppState.machine-show-all : Rectangle {
-            min-height: 40px;
-            vertical-stretch: 0;
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
+        if !AppState.machine-show-all && !root.compact : SegmentedBar {
+            label: "Machine wizard step";
+            SegmentedOption {
+                horizontal-stretch: 1;
+                text: "1. OS & Storage";
+                active: AppState.machine-wizard-step == 0;
+                clicked => { AppState.machine-wizard-step = 0; }
+            }
+            SegmentedOption {
+                horizontal-stretch: 1;
+                text: "2. Provisioning";
+                active: AppState.machine-wizard-step == 1;
+                clicked => { AppState.machine-wizard-step = 1; }
+            }
+            SegmentedOption {
+                horizontal-stretch: 1;
+                text: "3. Region & GPU";
+                active: AppState.machine-wizard-step == 2;
+                clicked => { AppState.machine-wizard-step = 2; }
+            }
+            SegmentedOption {
+                horizontal-stretch: 1;
+                text: "4. Review";
+                active: AppState.machine-wizard-step == 3;
+                clicked => { AppState.machine-wizard-step = 3; }
+            }
+        }
 
-            if !root.compact : HorizontalLayout {
-                padding: Theme.space-xs;
-                spacing: Theme.space-xs;
+        if !AppState.machine-show-all && root.compact : VerticalLayout {
+            spacing: Theme.space-xs;
 
+            SegmentedBar {
+                label: "Machine wizard step (1-2)";
                 SegmentedOption {
                     horizontal-stretch: 1;
                     text: "1. OS & Storage";
@@ -73,6 +94,9 @@ export component MachineTab inherits VerticalLayout {
                     active: AppState.machine-wizard-step == 1;
                     clicked => { AppState.machine-wizard-step = 1; }
                 }
+            }
+            SegmentedBar {
+                label: "Machine wizard step (3-4)";
                 SegmentedOption {
                     horizontal-stretch: 1;
                     text: "3. Region & GPU";
@@ -84,42 +108,6 @@ export component MachineTab inherits VerticalLayout {
                     text: "4. Review";
                     active: AppState.machine-wizard-step == 3;
                     clicked => { AppState.machine-wizard-step = 3; }
-                }
-            }
-
-            if root.compact : VerticalLayout {
-                padding: 4px;
-                spacing: 4px;
-
-                HorizontalLayout {
-                    spacing: 4px;
-                    SegmentedOption {
-                        horizontal-stretch: 1;
-                        text: "1. OS & Storage";
-                        active: AppState.machine-wizard-step == 0;
-                        clicked => { AppState.machine-wizard-step = 0; }
-                    }
-                    SegmentedOption {
-                        horizontal-stretch: 1;
-                        text: "2. Provisioning";
-                        active: AppState.machine-wizard-step == 1;
-                        clicked => { AppState.machine-wizard-step = 1; }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 4px;
-                    SegmentedOption {
-                        horizontal-stretch: 1;
-                        text: "3. Region & GPU";
-                        active: AppState.machine-wizard-step == 2;
-                        clicked => { AppState.machine-wizard-step = 2; }
-                    }
-                    SegmentedOption {
-                        horizontal-stretch: 1;
-                        text: "4. Review";
-                        active: AppState.machine-wizard-step == 3;
-                        clicked => { AppState.machine-wizard-step = 3; }
-                    }
                 }
             }
         }
@@ -221,9 +209,9 @@ export component MachineTab inherits VerticalLayout {
             }
 
             HorizontalLayout {
-                spacing: 6px;
+                spacing: Theme.space-sm;
                 if AppState.windows-dirty || AppState.gcp-dirty || AppState.aws-dirty : StatusPill {
-                    text: "● Unsaved";
+                    text: "Unsaved";
                     accent: Theme.accent-amber;
                     bg: Theme.accent-amber-soft;
                 }
@@ -850,7 +838,7 @@ export component MachineTab inherits VerticalLayout {
                 row-description: "Spot / hr: \{preset.spot-price}, On-Demand: \{preset.ondemand-price}, Status: \{preset.source-label}, Action: \{preset.selected ? "Selected" : "Available"}";
 
                 if !root.compact : HorizontalLayout {
-                    spacing: 6px;
+                    spacing: Theme.space-sm;
                     horizontal-stretch: 1;
 
                     Text {
@@ -1057,15 +1045,15 @@ export component MachineTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 10px;
-                padding-bottom: 10px;
+                padding-left: Theme.space-md;
+                padding-right: Theme.space-md;
+                padding-top: Theme.space-sm;
+                padding-bottom: Theme.space-sm;
                 spacing: Theme.space-sm;
                 alignment: start;
 
                 Text {
-                    text: "ℹ";
+                    text: "i";
                     color: Theme.accent-amber;
                     font-size: Theme.font-sm;
                     font-weight: 700;

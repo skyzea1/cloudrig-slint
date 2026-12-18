@@ -155,12 +155,12 @@ export component SaveStateBadge inherits HorizontalLayout {
     spacing: Theme.space-sm;
 
     if root.dirty : StatusPill {
-        text: "● Unsaved";
+        text: "Unsaved";
         accent: Theme.accent-amber;
         bg: Theme.accent-amber-soft;
     }
     if !root.dirty && root.saved : StatusPill {
-        text: "✓ Saved";
+        text: "Saved";
         accent: Theme.accent-green;
         bg: Theme.accent-green-soft;
     }
@@ -336,7 +336,7 @@ export component ActionButton inherits Rectangle {
 
         if root.loading : Text {
             accessible-role: none;
-            text: "↻";
+            text: "...";
             color: root.label-col;
             font-size: root.compact ? Theme.font-xs : Theme.font-sm;
             font-weight: 700;
@@ -609,7 +609,6 @@ export component MetricTile inherits Rectangle {
             color: Theme.text-muted;
             font-size: Theme.font-xs;
             font-weight: 700;
-            letter-spacing: 0.6px;
         }
 
         Text {
@@ -695,7 +694,7 @@ export component CalloutBanner inherits Rectangle {
             }
 
             VerticalLayout {
-                spacing: 3px;
+                spacing: Theme.space-xs;
                 alignment: center;
                 horizontal-stretch: 1;
 
@@ -704,7 +703,6 @@ export component CalloutBanner inherits Rectangle {
                     color: root.accent;
                     font-size: Theme.font-xs;
                     font-weight: 700;
-                    letter-spacing: 0.6px;
                 }
 
                 Text {
@@ -949,7 +947,7 @@ export component LabeledLineEdit inherits VerticalLayout {
             ? (root.hint != "" ? "\{root.hint} Error: \{root.error-text}" : "Error: \{root.error-text}")
             : root.hint;
 
-    spacing: root.error-text != "" ? 4px : 0px;
+    spacing: root.error-text != "" ? Theme.space-xs : 0px;
     alignment: start;
     vertical-stretch: 0;
     horizontal-stretch: root.input-width > 0px ? 0 : 1;
@@ -980,7 +978,7 @@ export component LabeledLineEdit inherits VerticalLayout {
             background: transparent;
 
             HorizontalLayout {
-                padding: root.error-text != "" ? 1px : 0px;
+                padding: root.error-text != "" ? Theme.space-xs : 0px;
 
                 LineEdit {
                     horizontal-stretch: 1;
@@ -1196,13 +1194,13 @@ export component AccessibleToast inherits Rectangle {
         toast-content := HorizontalLayout {
             padding-left: Theme.space-lg;
             padding-right: Theme.space-lg;
-            padding-top: 10px;
-            padding-bottom: 10px;
+            padding-top: Theme.space-sm;
+            padding-bottom: Theme.space-sm;
             spacing: Theme.space-md;
             alignment: space-between;
 
             Text {
-                text: (root.ok ? "✓ " : "✕ ") + root.message;
+                text: (root.ok ? "OK: " : "Error: ") + root.message;
                 color: root.ok ? Theme.accent-green : Theme.accent-red;
                 font-size: Theme.font-sm;
                 font-weight: 700;
@@ -1266,7 +1264,7 @@ export component ConfirmActionModal inherits Rectangle {
     y: 0;
     width: 100%;
     height: 100%;
-    background: #000000aa;
+    background: Theme.overlay-scrim;
 
     init => {
         cancel-btn.focus-button();
@@ -1339,7 +1337,7 @@ export component ConfirmActionModal inherits Rectangle {
                 alignment: center;
 
                 Rectangle {
-                    width: min(560px, root.width - 48px);
+                    width: max(240px, min(560px, root.width - 48px));
                     vertical-stretch: 0;
                     background: Theme.bg-card;
                     border-color: root.accent-color;
@@ -1379,15 +1377,14 @@ export component ConfirmActionModal inherits Rectangle {
                                 vertical-stretch: 0;
 
                                 VerticalLayout {
-                                    padding: 12px;
-                                    spacing: 6px;
+                                    padding: Theme.space-md;
+                                    spacing: Theme.space-sm;
 
                                     Text {
                                         text: root.target-header;
                                         color: root.accent-color;
                                         font-size: Theme.font-xs;
                                         font-weight: 700;
-                                        letter-spacing: 0.6px;
                                     }
 
                                     HorizontalLayout {
@@ -1462,7 +1459,7 @@ export component ConfirmActionModal inherits Rectangle {
                                             text: root.target-instance-id;
                                             color: Theme.text-secondary;
                                             font-size: Theme.font-xs;
-                                            font-family: "Consolas";
+                                            font-family: Theme.font-mono;
                                             horizontal-stretch: 1;
                                             overflow: elide;
                                         }
@@ -1491,7 +1488,7 @@ export component ConfirmActionModal inherits Rectangle {
                                     vertical-stretch: 0;
 
                                     HorizontalLayout {
-                                        padding: root.show-checkbox ? 10px : 0px;
+                                        padding: root.show-checkbox ? Theme.space-sm : 0px;
                                         option-checkbox := CheckBox {
                                             enabled: root.show-checkbox;
                                             text: root.checkbox-label;
@@ -1689,7 +1686,7 @@ export component DisclosureSection inherits Rectangle {
 
                     Text {
                         accessible-role: none;
-                        text: root.is-expanded ? "▾" : "▸";
+                        text: root.is-expanded ? "v" : ">";
                         color: Theme.accent-sky;
                         font-size: Theme.font-sm;
                         font-weight: 700;

@@ -281,9 +281,9 @@ export component HomeTab inherits VerticalLayout {
                     text: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING")
                         ? AppState.vm-state
                         : AppState.boot-wait-active
-                            ? "● BOOTING · \{AppState.boot-elapsed-text}"
+                            ? "BOOTING · \{AppState.boot-elapsed-text}"
                             : (AppState.vm-running && AppState.sunshine-ready)
-                                ? "● ONLINE READY"
+                                ? "ONLINE READY"
                                 : AppState.vm-state;
                     accent: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky
                         : AppState.boot-wait-active ? Theme.accent-sky
@@ -301,7 +301,7 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 if AppState.session-active : StatusPill {
-                    text: AppState.session-phase == "stopping" ? "● AUTO-STOPPING..." : "● STREAMING LIVE";
+                    text: AppState.session-phase == "stopping" ? "AUTO-STOPPING..." : "STREAMING LIVE";
                     accent: AppState.session-phase == "stopping" ? Theme.accent-amber : Theme.accent-sky;
                     bg: AppState.session-phase == "stopping" ? Theme.accent-amber-soft : Theme.accent-sky-soft;
                 }
@@ -338,10 +338,10 @@ export component HomeTab inherits VerticalLayout {
                 border-radius: Theme.radius-sm;
 
                 HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    padding-top: 5px;
-                    padding-bottom: 5px;
+                    padding-left: Theme.space-sm;
+                    padding-right: Theme.space-sm;
+                    padding-top: Theme.space-xs;
+                    padding-bottom: Theme.space-xs;
 
                     Text {
                         text: AppState.active-target-location != ""
@@ -364,9 +364,9 @@ export component HomeTab inherits VerticalLayout {
                     text: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING")
                         ? AppState.vm-state
                         : AppState.boot-wait-active
-                            ? "● BOOTING · \{AppState.boot-elapsed-text}"
+                            ? "BOOTING · \{AppState.boot-elapsed-text}"
                             : (AppState.vm-running && AppState.sunshine-ready)
-                                ? "● ONLINE READY"
+                                ? "ONLINE READY"
                                 : AppState.vm-state;
                     accent: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky
                         : AppState.boot-wait-active ? Theme.accent-sky
@@ -414,7 +414,7 @@ export component HomeTab inherits VerticalLayout {
             }
 
             for vm in AppState.active-vms : ActionButton {
-                text: vm.selected ? "● \{vm.name}" : vm.name;
+                text: vm.selected ? "\{vm.name}" : vm.name;
                 variant: vm.selected ? "primary" : "secondary";
                 compact: true;
                 enabled: !vm.selected && !AppState.vm-action-busy;
@@ -487,8 +487,8 @@ export component HomeTab inherits VerticalLayout {
             HorizontalLayout {
                 padding-left: Theme.space-md;
                 padding-right: Theme.space-md;
-                padding-top: 8px;
-                padding-bottom: 8px;
+                padding-top: Theme.space-sm;
+                padding-bottom: Theme.space-sm;
                 spacing: Theme.space-md;
                 alignment: space-between;
 
@@ -501,7 +501,7 @@ export component HomeTab inherits VerticalLayout {
                         accessible-role: none;
                         width: 8px;
                         height: 8px;
-                        border-radius: 4px;
+                        border-radius: Theme.radius-xs;
                         background: AppState.session-phase == "stopping" ? Theme.accent-amber : Theme.accent-green;
                     }
 
@@ -722,7 +722,6 @@ export component HomeTab inherits VerticalLayout {
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
                         font-weight: 700;
-                        letter-spacing: 0.6px;
                         vertical-alignment: center;
                     }
                     ActionButton {
@@ -802,7 +801,6 @@ export component HomeTab inherits VerticalLayout {
                     color: Theme.text-muted;
                     font-size: Theme.font-xs;
                     font-weight: 700;
-                    letter-spacing: 0.6px;
                 }
 
                 HorizontalLayout {
@@ -997,12 +995,12 @@ export component HomeTab inherits VerticalLayout {
 
                 if AppState.own-host != "" : StatusPill {
                     text: AppState.own-status == "ONLINE"
-                        ? "● ONLINE · Sunshine Ready"
+                        ? "ONLINE · Sunshine Ready"
                         : AppState.own-status == "WAKING"
-                            ? "● WAKING"
+                            ? "WAKING"
                             : AppState.own-status == "CHECKING"
-                                ? "● CHECKING"
-                                : "● OFFLINE";
+                                ? "CHECKING"
+                                : "OFFLINE";
                     accent: AppState.own-status == "ONLINE" ? Theme.accent-green
                         : AppState.own-status == "WAKING" ? Theme.accent-amber
                         : AppState.own-status == "CHECKING" ? Theme.accent-sky
@@ -1462,7 +1460,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     Text {
-                        text: AppState.bootstrap-console-expanded ? "▴" : "▾";
+                        text: AppState.bootstrap-console-expanded ? "^" : "v";
                         color: Theme.text-muted;
                         font-size: Theme.font-sm;
                         vertical-alignment: center;

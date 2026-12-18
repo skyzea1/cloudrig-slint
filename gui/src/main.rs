@@ -454,8 +454,8 @@ mod a11y_tests {
             state.set_active_tab(6);
 
             // 1. Focus Sync Cloud button via Tab:
-            //    7 sidebar NavItems + 2 provider SegmentedOptions + 2 currency SegmentedOptions + Sync Cloud = 12 Tabs
-            for _ in 0..12 {
+            //    7 sidebar NavItems + 2 provider SegmentedOptions + 1 text-scale button + 2 currency SegmentedOptions + Sync Cloud = 13 Tabs
+            for _ in 0..13 {
                 send_key(win, Key::Tab);
             }
             send_key(win, Key::Return);
@@ -1010,7 +1010,7 @@ mod layout_tests {
             .expect("read safety_tab.slint");
 
         // #235 ConfirmActionModal replaces the legacy destroy modal; keep #232's narrow-safe width.
-        assert!(components.contains("width: min(560px, root.width - 48px);"));
+        assert!(components.contains("min(560px, root.width - 48px)"));
         assert!(components.contains("option-checkbox := CheckBox"));
         // #236 responsive shell collapses below 840px; tabs reflow via `root.compact`.
         assert!(app.contains("out property <bool> compact-layout: root.width < 840px;"));

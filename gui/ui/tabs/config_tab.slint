@@ -436,14 +436,14 @@ export component ConfigTab inherits VerticalLayout {
                     selected => { AppState.streaming-dirty = true; AppLogic.select-game-res(self.current-index); }
                 }
                 if AppState.game-res-index == 7 : HorizontalLayout {
-                    padding-left: 16px;
+                    padding-left: Theme.space-lg;
                     spacing: Theme.space-md;
                     alignment: start;
 
                     Rectangle {
                         width: 2px;
                         background: Theme.border-subtle;
-                        border-radius: 1px;
+                        border-radius: Theme.radius-xs;
                     }
 
                     LabeledLineEdit {
@@ -481,14 +481,14 @@ export component ConfigTab inherits VerticalLayout {
                     selected => { AppState.streaming-dirty = true; AppLogic.select-game-fps(self.current-index); }
                 }
                 if AppState.game-fps-index == 6 : HorizontalLayout {
-                    padding-left: 16px;
+                    padding-left: Theme.space-lg;
                     spacing: Theme.space-md;
                     alignment: start;
 
                     Rectangle {
                         width: 2px;
                         background: Theme.border-subtle;
-                        border-radius: 1px;
+                        border-radius: Theme.radius-xs;
                     }
 
                     LabeledLineEdit {
@@ -586,14 +586,14 @@ export component ConfigTab inherits VerticalLayout {
                     selected => { AppState.streaming-dirty = true; AppLogic.select-game-bitrate(self.current-index); }
                 }
                 if AppState.game-bitrate-index == 9 : HorizontalLayout {
-                    padding-left: 16px;
+                    padding-left: Theme.space-lg;
                     spacing: Theme.space-md;
                     alignment: start;
 
                     Rectangle {
                         width: 2px;
                         background: Theme.border-subtle;
-                        border-radius: 1px;
+                        border-radius: Theme.radius-xs;
                     }
 
                     LabeledLineEdit {
@@ -939,7 +939,7 @@ export component ConfigTab inherits VerticalLayout {
 
                 HorizontalLayout {
                     alignment: space-between;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     LiveStatusText {
                         text: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
                         text-color: Theme.accent-sky;
@@ -952,7 +952,7 @@ export component ConfigTab inherits VerticalLayout {
                         live-region: AccessibleLiveness.polite;
                     }
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: Theme.space-sm;
                         alignment: end;
                         Text {
                             text: "\{AppState.dep-install-percent}%";

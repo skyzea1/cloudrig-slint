@@ -272,7 +272,8 @@ fn check_theme_slint(content: &str) -> Vec<String> {
         if code.contains("property <length> font-") {
             if let Some(colon_idx) = code.find(':') {
                 let rhs = code[colon_idx + 1..].trim().trim_end_matches(';').trim();
-                let is_integer_px = rhs.strip_suffix("px").is_some_and(|digits| {
+                let base_rhs = rhs.trim_end_matches("* root.clamped-text-scale").trim();
+                let is_integer_px = base_rhs.strip_suffix("px").is_some_and(|digits| {
                     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
                 });
                 if !is_integer_px {

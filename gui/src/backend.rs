@@ -3484,6 +3484,7 @@ enum JsonFetchErrorPolicy {
     },
     Latency,
     Deps,
+    #[cfg(test)]
     Silent,
 }
 
@@ -3586,6 +3587,7 @@ impl JsonFetchErrorPolicy {
                     .into_structured("Could not parse dependency check JSON")
                     .message,
             )),
+            #[cfg(test)]
             Self::Silent => None,
         }
     }

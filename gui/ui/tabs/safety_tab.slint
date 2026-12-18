@@ -33,17 +33,17 @@ export component SafetyTab inherits VerticalLayout {
                     bg: Theme.accent-sky-soft;
                 }
                 if !AppState.safety-dirty && AppState.watchdog-sync-state == "failed" : StatusPill {
-                    text: "⚠ Sync Failed";
+                    text: "Sync Failed";
                     accent: Theme.accent-amber;
                     bg: Theme.accent-amber-soft;
                 }
                 if !AppState.safety-dirty && AppState.watchdog-sync-state == "synced" : StatusPill {
-                    text: "✓ Saved & Synced";
+                    text: "Saved & Synced";
                     accent: Theme.accent-green;
                     bg: Theme.accent-green-soft;
                 }
                 if !AppState.safety-dirty && AppState.watchdog-sync-state == "pending-start" && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all") : StatusPill {
-                    text: "✓ Saved · Next Start";
+                    text: "Saved · Next Start";
                     accent: Theme.accent-sky;
                     bg: Theme.accent-sky-soft;
                 }
@@ -486,7 +486,7 @@ export component SafetyTab inherits VerticalLayout {
 
         // Budget Guard (Client-Side Spending Caps)
         VerticalLayout {
-            spacing: 8px;
+            spacing: Theme.space-sm;
             alignment: start;
 
             Text {
@@ -673,7 +673,7 @@ export component SafetyTab inherits VerticalLayout {
                         : "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}";
 
                     if !root.compact : HorizontalLayout {
-                        spacing: 8px;
+                        spacing: Theme.space-sm;
                         horizontal-stretch: 1;
 
                         Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; wrap: word-wrap; }
@@ -693,7 +693,7 @@ export component SafetyTab inherits VerticalLayout {
                     }
 
                     if root.compact : VerticalLayout {
-                        spacing: 4px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
 
                         HorizontalLayout {
@@ -754,9 +754,9 @@ export component SafetyTab inherits VerticalLayout {
                     text: AppState.cloud-sync-state == "syncing"
                         ? "Syncing..."
                         : AppState.cloud-sync-state == "error"
-                            ? "● Sync Failed"
+                            ? "Sync Failed"
                             : AppState.cloud-sync-state == "partial"
-                                ? "● Partial Sync"
+                                ? "Partial Sync"
                                 : "\{AppState.resource-inventory.length} Items";
                     accent: AppState.cloud-sync-state == "syncing"
                         ? Theme.accent-sky
@@ -798,7 +798,7 @@ export component SafetyTab inherits VerticalLayout {
             border-radius: Theme.radius-md;
 
             HorizontalLayout {
-                padding: 12px;
+                padding: Theme.space-md;
                 spacing: Theme.space-md;
                 alignment: space-between;
 
@@ -831,7 +831,7 @@ export component SafetyTab inherits VerticalLayout {
             border-radius: Theme.radius-md;
 
             HorizontalLayout {
-                padding: 10px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-md;
                 alignment: space-between;
 
@@ -839,7 +839,7 @@ export component SafetyTab inherits VerticalLayout {
                     text: AppState.cloud-sync-error != ""
                         ? "Partial sync: \{AppState.cloud-sync-error}"
                         : "Some \{AppState.provider-short} resource inventory queries failed. Showing available items.";
-                    color: #FDE68A;
+                    color: Theme.accent-amber;
                     font-size: Theme.font-sm;
                     wrap: word-wrap;
                     vertical-alignment: center;
