@@ -27,6 +27,7 @@ export struct DepRow {
 }
 
 export struct DiskRow {
+    summary: string,
     name: string,
     location: string,
     size-gb: int,
@@ -37,6 +38,7 @@ export struct DiskRow {
 }
 
 export struct SnapshotRow {
+    summary: string,
     name: string,
     status: string,
     disk-size-gb: int,
@@ -94,17 +96,31 @@ export global AppState {
     in-out property <bool> checking-backend: false;
     in-out property <bool> backend-check-done: false;
     in-out property <bool> busy: false;
+    in-out property <bool> vm-action-busy: false;
+    in-out property <bool> cloud-sync-busy: false;
+    in-out property <string> active-action-kind: "";
+    in-out property <bool> session-active: false;
+    in-out property <string> session-phase: "";   // "" | "booting" | "streaming" | "stopping"
+    in-out property <string> session-target: "";
+    in-out property <bool> close-session-modal-open: false;
     in-out property <bool> saving-config: false;
+    out property <bool> busy-or-saving: root.busy || root.saving-config;
     in-out property <bool> updating: false;
     in-out property <bool> checking-quota: false;
     in-out property <bool> checking-spend: false;
     in-out property <bool> testing-latency: false;
     in-out property <string> banner-text: "Ready — sync cloud or click Start & Play.";
     in-out property <bool> banner-ok: true;
-    in-out property <bool> setup-incomplete: false;
+    in-out property <string> banner-level: "ok"; // "ok" | "warn" | "error"
     in-out property <string> error-hint: "";
-    in-out property <bool> error-hint-is-stockout: false;
+    in-out property <string> error-hint-code: "";
+    in-out property <string> error-hint-kind: "none"; // "none" | "stockout" | "bootstrap" | "auth" | "generic"
+    in-out property <string> error-hint-severity: "error"; // "error" | "warn"
     in-out property <string> error-hint-ondemand-label: "";
+    in-out property <string> error-hint-primary-label: "";
+    in-out property <string> error-hint-secondary-label: "";
+    in-out property <string> error-hint-primary-action: "";
+    in-out property <string> error-hint-secondary-action: "";
     in-out property <bool> toast-visible: false;
     in-out property <bool> toast-ok: true;
     in-out property <string> toast-text: "";
@@ -129,6 +145,12 @@ export global AppState {
     in-out property <string> saved-tailscale-auth-key: "";
     in-out property <bool> deps-all-ready: false;
     in-out property <string> deps-status-text: "Checking...";
+    in-out property <bool> cloud-auth-ready: false;
+    in-out property <string> cloud-auth-source: "";
+    in-out property <bool> tailscale-key-ready: false;
+    in-out property <string> setup-missing-summary: "";
+    out property <bool> setup-incomplete: !root.deps-all-ready || !root.cloud-auth-ready || !root.tailscale-key-ready;
+    out property <int> setup-remaining-count: (root.deps-all-ready ? 0 : 1) + (root.cloud-auth-ready ? 0 : 1) + (root.tailscale-key-ready ? 0 : 1);
     in-out property <bool> testing-credentials: false;
     in-out property <string> cred-test-status: ""; // "" | "ok" | "error"
     in-out property <string> cred-test-message: "";
@@ -168,6 +190,10 @@ export global AppState {
     in-out property <string> storage-modal-error: "";
     in-out property <string> storage-modal-detail: "";
 
+    // Budget cap override confirmation modal
+    in-out property <bool> budget-override-modal-open: false;
+    in-out property <string> budget-override-message: "";
+
     // Top-bar update badge & Tools & Updates state
     in-out property <bool> update-available: false;
     in-out property <string> update-action-mode: "none"; // "none" | "one-click" | "manual"
@@ -187,6 +213,8 @@ export global AppState {
     // Home — Hero VM Status
     in-out property <bool> cloud-synced: false;
     in-out property <bool> cloud-syncing: true;
+    in-out property <string> cloud-sync-state: "syncing"; // "syncing" | "ok" | "partial" | "error"
+    in-out property <string> cloud-sync-error: "";
     in-out property <string> provider-short: "GCP";
     in-out property <string> active-target-name: "";
     in-out property <string> active-target-location: "";
@@ -324,6 +352,9 @@ export global AppState {
     in-out property <bool> auto-stop-on-exit: true;
     in-out property <string> game-idle-min: "15";
     in-out property <string> game-max-session-hours: "6";
+    in-out property <string> monthly-budget-usd: "0";
+    in-out property <string> session-budget-usd: "0";
+    in-out property <string> budget-alert-pct: "80";
     in-out property <string> gcp-daily-stop-cron: "0 4 * * *";
     in-out property <string> gcp-timezone: "Asia/Kuala_Lumpur";
     in-out property <string> aws-daily-stop-cron: "0 4 * * *";
@@ -334,6 +365,9 @@ export global AppState {
     in-out property <string> schedule-preview: "Schedule preview: Stops your GCP VM every day at 4:00 AM (Asia/Kuala_Lumpur).";
     in-out property <string> safety-idle-error: "";
     in-out property <string> safety-max-session-error: "";
+    in-out property <string> safety-monthly-budget-error: "";
+    in-out property <string> safety-session-budget-error: "";
+    in-out property <string> safety-budget-alert-error: "";
     in-out property <string> safety-cron-error: "";
     in-out property <string> safety-timezone-error: "";
     in-out property <bool> safety-has-errors: false;
@@ -352,15 +386,16 @@ export global AppState {
     in-out property <int> selected-estimator-vm-index: 0;
     in-out property <float> hours-per-week: 10.0;
     in-out property <string> monthly-hours-label: "(43 hrs/month)";
-    in-out property <string> monthly-compute-text: "RM 30.80";
-    in-out property <string> monthly-compute-sub: "RM 0.71/hr Spot";
-    in-out property <string> monthly-disk-text: "RM 56.96";
-    in-out property <string> monthly-disk-sub: "160 GB Balanced SSD";
-    in-out property <string> monthly-egress-text: "RM 0.00";
+    in-out property <string> monthly-compute-text: "--";
+    in-out property <string> monthly-compute-sub: "Sync cloud to estimate";
+    in-out property <string> monthly-disk-text: "--";
+    in-out property <string> monthly-disk-sub: "Sync cloud to estimate";
+    in-out property <string> monthly-egress-text: "--";
     in-out property <bool> monthly-egress-free: true;
-    in-out property <string> monthly-egress-sub: "9.0 GB/hr (389 GB/mo @ 20 Mbps)";
-    in-out property <string> monthly-total-text: "RM 87.76 ($19.72)";
-    in-out property <string> fx-rate-sub: "FX: 1 USD = RM 4.45";
+    in-out property <string> monthly-egress-sub: "Sync cloud to estimate";
+    in-out property <string> monthly-total-text: "--";
+    in-out property <string> fx-rate-sub: "Sync cloud to estimate";
+    in-out property <bool> fx-is-fallback: false;
     in-out property <string> egress-tip: "GCP Standard Network Tier includes 200 GiB/month free internet egress (then ~$0.085/GB). Lower Moonlight bitrate in Config to stay inside the free tier.";
 
     in-out property <bool> has-aws-spend: false;
@@ -369,6 +404,22 @@ export global AppState {
     in-out property <string> aws-spend-period: "";
     in-out property <string> aws-spend-note: "";
     in-out property <string> aws-billing-url: "";
+
+    in-out property <bool> has-gcp-spend: false;
+    in-out property <string> gcp-spend-total: "";
+    in-out property <string> gcp-spend-period: "";
+    in-out property <string> gcp-spend-breakdown: "";
+    in-out property <string> gcp-spend-note: "";
+    in-out property <string> gcp-billing-url: "https://console.cloud.google.com/billing";
+
+    in-out property <bool> has-monthly-budget: false;
+    in-out property <float> budget-progress: 0.0;
+    in-out property <int> budget-percent: 0;
+    in-out property <string> budget-progress-text: "";
+    in-out property <string> budget-progress-level: "ok"; // "ok" | "warn" | "error"
+
+    in-out property <string> storage-burn-total-text: "";
+    in-out property <string> storage-burn-detail-text: "";
 
     in-out property <[DiskRow]> disk-rows: [];
     in-out property <[SnapshotRow]> snapshot-rows: [];
@@ -429,6 +480,9 @@ export global AppLogic {
     callback unsaved-modal-discard();
     callback unsaved-modal-cancel();
     callback sync-cloud();
+    callback refresh-status();
+    callback confirm-close-with-session();
+    callback cancel-close-with-session();
     callback retry-backend();
     callback start-update();
     callback check-updates();
@@ -436,6 +490,7 @@ export global AppLogic {
     callback dismiss-error-hint();
     callback dismiss-preflight-error();
     callback dismiss-session-warning();
+    callback invoke-error-recovery(string);
     callback retry-spot-create();
     callback launch-on-demand();
     callback dismiss-toast();
@@ -447,10 +502,13 @@ export global AppLogic {
     callback cancel-wait();
     callback stop-box();
     callback create-box();
+    callback start-box();
     callback request-destroy-box();
     callback confirm-destroy-box(bool);
     callback confirm-action-confirm();
     callback confirm-action-cancel();
+    callback confirm-budget-override();
+    callback cancel-budget-override();
     callback stop-specific-vm(string, string, string);
     callback select-active-vm(string);
     callback play-own-pc();
@@ -484,9 +542,13 @@ export global AppLogic {
     callback select-gpu-preset(string, string);
     callback select-vm-os-mode(int);
     callback select-disk-type(int);
+    callback edit-disk-size();
     callback toggle-spot(bool);
+    callback select-gcp-network-tier(int);
+    callback save-machine-settings();
     callback save-all-settings();
     callback save-and-create-box();
+    callback save-and-start-box();
 
     // Safety actions
     callback toggle-auto-stop(bool);
@@ -507,6 +569,8 @@ export global AppLogic {
     callback set-hours-per-week(float);
     callback refresh-aws-spend();
     callback open-aws-billing();
+    callback refresh-gcp-spend();
+    callback open-gcp-billing();
     callback create-gcp-snapshot();
     callback snapshot-disk(string, string);
     callback open-resize-disk-modal(string, string, int, string);
@@ -527,6 +591,7 @@ export global AppLogic {
     callback save-and-sync-cloud();
     callback recheck-deps();
     callback install-dep(string, string, bool);
+    callback cancel-dep-install();
     callback select-game-res(int);
     callback select-game-fps(int);
     callback select-game-bitrate(int);

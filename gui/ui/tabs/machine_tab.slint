@@ -193,10 +193,18 @@ export component MachineTab inherits VerticalLayout {
                 }
             }
 
-            StatusPill {
-                text: AppState.vm-os-mode-index == 1 ? "Windows 11 Pro" : "Linux";
-                accent: Theme.accent-sky;
-                bg: Theme.accent-sky-soft;
+            HorizontalLayout {
+                spacing: 6px;
+                if AppState.windows-dirty || AppState.gcp-dirty || AppState.aws-dirty : StatusPill {
+                    text: "● Unsaved";
+                    accent: Theme.accent-amber;
+                    bg: Theme.accent-amber-soft;
+                }
+                StatusPill {
+                    text: AppState.vm-os-mode-index == 1 ? "Windows 11 Pro" : "Linux";
+                    accent: Theme.accent-sky;
+                    bg: Theme.accent-sky-soft;
+                }
             }
         }
 
@@ -228,13 +236,13 @@ export component MachineTab inherits VerticalLayout {
                     SegmentedOption {
                         text: "Linux (Ubuntu 22.04 + Steam)";
                         active: AppState.vm-os-mode-index == 0;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.saving-config && AppState.backend-ok;
                         clicked => { AppLogic.select-vm-os-mode(0); }
                     }
                     SegmentedOption {
                         text: "Windows 11 Pro (Automated Setup)";
                         active: AppState.vm-os-mode-index == 1;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.saving-config && AppState.backend-ok;
                         clicked => { AppLogic.select-vm-os-mode(1); }
                     }
                 }
@@ -276,7 +284,7 @@ export component MachineTab inherits VerticalLayout {
             show-hint: false;
             label-width: 110px;
             input-width: 360px;
-            enabled: !AppState.busy && AppState.backend-ok;
+            enabled: !AppState.saving-config && AppState.backend-ok;
             model: AppState.gcp-disk-type-options;
             current-index <=> AppState.gcp-disk-type-index;
             selected => { AppLogic.select-disk-type(self.current-index); }
@@ -289,7 +297,7 @@ export component MachineTab inherits VerticalLayout {
             show-hint: false;
             label-width: 110px;
             input-width: 360px;
-            enabled: !AppState.busy && AppState.backend-ok;
+            enabled: !AppState.saving-config && AppState.backend-ok;
             model: AppState.aws-disk-type-options;
             current-index <=> AppState.aws-disk-type-index;
             selected => { AppLogic.select-disk-type(self.current-index); }
@@ -310,7 +318,7 @@ export component MachineTab inherits VerticalLayout {
                 error-text: AppState.gcp-disk-gb-error;
                 text <=> AppState.gcp-disk-gb;
                 edited => {
-                    AppState.gcp-dirty = true;
+                    AppLogic.edit-disk-size();
                     AppLogic.validate-form-fields();
                 }
             }
@@ -326,7 +334,7 @@ export component MachineTab inherits VerticalLayout {
                 error-text: AppState.gcp-games-disk-gb-error;
                 text <=> AppState.gcp-games-disk-gb;
                 edited => {
-                    AppState.gcp-dirty = true;
+                    AppLogic.edit-disk-size();
                     AppLogic.validate-form-fields();
                 }
 
@@ -348,7 +356,7 @@ export component MachineTab inherits VerticalLayout {
                 error-text: AppState.aws-disk-gb-error;
                 text <=> AppState.aws-disk-gb;
                 edited => {
-                    AppState.aws-dirty = true;
+                    AppLogic.edit-disk-size();
                     AppLogic.validate-form-fields();
                 }
             }
@@ -364,7 +372,7 @@ export component MachineTab inherits VerticalLayout {
                 error-text: AppState.aws-games-disk-gb-error;
                 text <=> AppState.aws-games-disk-gb;
                 edited => {
-                    AppState.aws-dirty = true;
+                    AppLogic.edit-disk-size();
                     AppLogic.validate-form-fields();
                 }
 
@@ -380,8 +388,10 @@ export component MachineTab inherits VerticalLayout {
             ActionButton {
                 text: "Save OS & Storage";
                 compact: true;
-                enabled: !AppState.busy && !AppState.has-form-errors;
-                clicked => { AppLogic.save-all-settings(); }
+                enabled: !AppState.saving-config && !AppState.has-form-errors;
+                loading: AppState.saving-config;
+                loading-text: "Saving...";
+                clicked => { AppLogic.save-machine-settings(); }
             }
 
             if !AppState.machine-show-all : ActionButton {
@@ -448,13 +458,13 @@ export component MachineTab inherits VerticalLayout {
                     SegmentedOption {
                         text: "Spot VM (60–90% cheaper)";
                         active: AppState.use-spot;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.saving-config && AppState.backend-ok;
                         clicked => { AppLogic.toggle-spot(true); }
                     }
                     SegmentedOption {
                         text: "Standard On-Demand";
                         active: !AppState.use-spot;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.saving-config && AppState.backend-ok;
                         clicked => { AppLogic.toggle-spot(false); }
                     }
                 }
@@ -489,20 +499,14 @@ export component MachineTab inherits VerticalLayout {
                     SegmentedOption {
                         text: "STANDARD (200 GiB/mo free)";
                         active: AppState.gcp-network-tier-index == 0;
-                        enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => {
-                            AppState.gcp-network-tier-index = 0;
-                            AppLogic.save-all-settings();
-                        }
+                        enabled: !AppState.saving-config && AppState.backend-ok;
+                        clicked => { AppLogic.select-gcp-network-tier(0); }
                     }
                     SegmentedOption {
                         text: "PREMIUM (Lowest latency)";
                         active: AppState.gcp-network-tier-index == 1;
-                        enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => {
-                            AppState.gcp-network-tier-index = 1;
-                            AppLogic.save-all-settings();
-                        }
+                        enabled: !AppState.saving-config && AppState.backend-ok;
+                        clicked => { AppLogic.select-gcp-network-tier(1); }
                     }
                 }
             }
@@ -524,7 +528,7 @@ export component MachineTab inherits VerticalLayout {
 
             CheckBox {
                 text: "Auto-Stop VM when Moonlight exits (recommended)";
-                enabled: !AppState.busy && AppState.backend-ok;
+                enabled: !AppState.saving-config && AppState.backend-ok;
                 checked <=> AppState.auto-stop-on-exit;
                 toggled => { AppLogic.toggle-auto-stop(self.checked); }
             }
@@ -581,7 +585,9 @@ export component MachineTab inherits VerticalLayout {
                 ActionButton {
                     text: "Refresh Catalog";
                     compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
+                    enabled: !AppState.cloud-sync-busy && AppState.backend-ok;
+                    loading: AppState.cloud-sync-busy;
+                    loading-text: "Refreshing...";
                     clicked => { AppLogic.sync-cloud(); }
                 }
                 ActionButton {
@@ -609,9 +615,12 @@ export component MachineTab inherits VerticalLayout {
                 required: true;
                 hint: "Cloud region where your gaming VM will be created.";
                 show-hint: false;
-                label-trailing: AppState.testing-latency ? "Probing regions..." : (AppState.has-latency-report ? "Sorted by lowest latency" : "");
+                label-trailing: AppState.region-options.length == 0
+                    ? "Sync Cloud to load regions"
+                    : (AppState.testing-latency ? "Probing regions..." : (AppState.has-latency-report ? "Sorted by lowest latency" : ""));
                 label-trailing-color: AppState.testing-latency ? Theme.accent-sky : Theme.text-muted;
                 input-height: 36px;
+                enabled: AppState.region-options.length > 0 && !AppState.cloud-sync-busy;
                 model: AppState.region-options;
                 current-index <=> AppState.selected-region-index;
                 selected => { AppLogic.select-region(self.current-index); }
@@ -624,12 +633,20 @@ export component MachineTab inherits VerticalLayout {
                 required: true;
                 hint: "Availability zone within the selected region. Auto-selects best availability.";
                 show-hint: false;
-                label-trailing: "Auto-selects best availability";
+                label-trailing: AppState.zone-options.length == 0 ? "Sync Cloud to load regions" : "Auto-selects best availability";
                 input-height: 36px;
+                enabled: AppState.zone-options.length > 0 && !AppState.cloud-sync-busy;
                 model: AppState.zone-options;
                 current-index <=> AppState.selected-zone-index;
                 selected => { AppLogic.select-zone(self.current-index); }
             }
+        }
+
+        if AppState.region-options.length == 0 : Text {
+            text: "Sync Cloud to load regions";
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            wrap: word-wrap;
         }
 
         // Slim Recessed Latency Recommendation & Status Strip
@@ -889,7 +906,7 @@ export component MachineTab inherits VerticalLayout {
                     if !preset.selected : ActionButton {
                         text: "Select";
                         compact: true;
-                        enabled: !AppState.busy;
+                        enabled: !AppState.saving-config && !AppState.cloud-sync-busy;
                         clicked => { AppLogic.select-gpu-preset(preset.machine-type, preset.gpu-type); }
                     }
                 }
@@ -968,6 +985,40 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
+        if !AppState.vm-missing : Rectangle {
+            background: Theme.accent-amber-soft;
+            border-color: Theme.accent-amber;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                Text {
+                    text: "ℹ";
+                    color: Theme.accent-amber;
+                    font-size: Theme.font-sm;
+                    font-weight: 700;
+                    vertical-alignment: top;
+                }
+                Text {
+                    text: AppState.active-target-name != ""
+                        ? "Existing VM detected (\{AppState.active-target-name} · \{AppState.vm-state}). Starting it will keep its current hardware. Use Recreate Cloud VM to apply new specs."
+                        : "Existing VM detected (\{AppState.vm-state}). Starting it will keep its current hardware. Use Recreate Cloud VM to apply new specs.";
+                    color: Theme.accent-amber;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
@@ -981,16 +1032,36 @@ export component MachineTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
                 ActionButton {
                     text: "Save Machine Settings";
-                    variant: "primary";
-                    enabled: !AppState.busy && !AppState.has-form-errors;
-                    clicked => { AppLogic.save-all-settings(); }
+                    variant: AppState.vm-missing ? "primary" : "secondary";
+                    enabled: !AppState.saving-config && !AppState.has-form-errors;
+                    loading: AppState.saving-config;
+                    loading-text: "Saving...";
+                    clicked => { AppLogic.save-machine-settings(); }
                 }
-                ActionButton {
+                if AppState.vm-missing : ActionButton {
                     text: "Create Cloud VM";
                     variant: "success";
-                    enabled: !AppState.busy && !AppState.saving-config && AppState.backend-ok && !AppState.has-form-errors;
+                    enabled: !AppState.vm-action-busy && !AppState.session-active && !AppState.saving-config && AppState.backend-ok && !AppState.has-form-errors;
+                    loading: AppState.vm-action-busy && (AppState.active-action-kind == "create-vm" || AppState.active-action-kind == "start-vm");
+                    loading-text: "Creating...";
                     clicked => {
                         AppLogic.save-and-create-box();
+                    }
+                }
+                if !AppState.vm-missing : ActionButton {
+                    text: "Start Existing VM";
+                    variant: "primary";
+                    enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok && !AppState.vm-running && !AppState.has-form-errors;
+                    clicked => {
+                        AppLogic.save-and-start-box();
+                    }
+                }
+                if !AppState.vm-missing : ActionButton {
+                    text: "Recreate Cloud VM";
+                    variant: "warning";
+                    enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok;
+                    clicked => {
+                        AppLogic.request-destroy-box();
                     }
                 }
             }
