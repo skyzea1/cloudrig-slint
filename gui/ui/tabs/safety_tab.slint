@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, ActionButton, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, TargetBadge, ActionButton, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -27,7 +27,27 @@ export component SafetyTab inherits VerticalLayout {
                     accent: Theme.accent-amber;
                     bg: Theme.accent-amber-soft;
                 }
-                if !AppState.safety-dirty && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all") : StatusPill {
+                if !AppState.safety-dirty && AppState.watchdog-sync-state == "syncing" : StatusPill {
+                    text: "Syncing...";
+                    accent: Theme.accent-sky;
+                    bg: Theme.accent-sky-soft;
+                }
+                if !AppState.safety-dirty && AppState.watchdog-sync-state == "failed" : StatusPill {
+                    text: "⚠ Sync Failed";
+                    accent: Theme.accent-amber;
+                    bg: Theme.accent-amber-soft;
+                }
+                if !AppState.safety-dirty && AppState.watchdog-sync-state == "synced" : StatusPill {
+                    text: "✓ Saved & Synced";
+                    accent: Theme.accent-green;
+                    bg: Theme.accent-green-soft;
+                }
+                if !AppState.safety-dirty && AppState.watchdog-sync-state == "pending-start" && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all") : StatusPill {
+                    text: "✓ Saved · Next Start";
+                    accent: Theme.accent-sky;
+                    bg: Theme.accent-sky-soft;
+                }
+                if !AppState.safety-dirty && AppState.watchdog-sync-state == "" && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all") : StatusPill {
                     text: "✓ Saved";
                     accent: Theme.accent-green;
                     bg: Theme.accent-green-soft;
@@ -69,7 +89,7 @@ export component SafetyTab inherits VerticalLayout {
                 font-weight: 700;
             }
             Text {
-                text: "Monitors Tailscale stream traffic (>= 200 KB/min), WAN game downloads (>= 10 MB/min), and Steam disk writes (with a 20-min boot grace period).";
+                text: "Monitors Tailscale stream traffic (>= 200 KB/min), WAN game downloads (>= 10 MB/min), and Steam disk writes (with a 20-min boot grace period). Watchdogs send an in-VM warning and give a 2-minute grace countdown before power-off.";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
@@ -120,6 +140,72 @@ export component SafetyTab inherits VerticalLayout {
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
             }
+
+            // Inline Layer 2 VM Watchdog Sync Status Strip
+            Rectangle {
+                background: AppState.watchdog-sync-state == "synced" ? Theme.accent-green-soft
+                    : AppState.watchdog-sync-state == "failed" ? Theme.accent-amber-soft
+                    : AppState.watchdog-sync-state == "syncing" || AppState.watchdog-sync-state == "pending-start" ? Theme.accent-sky-soft
+                    : Theme.bg-input;
+                border-color: AppState.watchdog-sync-state == "synced" ? Theme.accent-green
+                    : AppState.watchdog-sync-state == "failed" ? Theme.accent-amber
+                    : AppState.watchdog-sync-state == "syncing" || AppState.watchdog-sync-state == "pending-start" ? Theme.accent-sky
+                    : Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+                vertical-stretch: 0;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: Theme.space-md;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        alignment: center;
+
+                        Text {
+                            text: AppState.watchdog-sync-message != ""
+                                ? AppState.watchdog-sync-message
+                                : (!AppState.vm-missing
+                                    ? (AppState.vm-running
+                                        ? "Running VM (\{AppState.active-target-name}) — Save or click Sync Now to push Layer 2 limits without restarting."
+                                        : "Stopped VM (\{AppState.active-target-name}) — Limits sync to cloud metadata and apply on next start.")
+                                    : "Applies on Next Start — No existing VM detected yet; limits will apply automatically on launch.");
+                            color: AppState.watchdog-sync-state == "synced" ? Theme.accent-green
+                                : AppState.watchdog-sync-state == "failed" ? Theme.accent-amber
+                                : AppState.watchdog-sync-state == "syncing" || AppState.watchdog-sync-state == "pending-start" ? Theme.accent-sky
+                                : Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "Legacy VMs created before live metadata sync pick up new limits on their next start or rebuild.";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if !AppState.vm-missing || AppState.watchdog-sync-state == "failed" : VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            text: AppState.watchdog-syncing ? "Syncing..."
+                                : (AppState.watchdog-sync-state == "failed" ? "Retry Sync" : "Sync Now");
+                            compact: true;
+                            height: 28px;
+                            enabled: !AppState.watchdog-syncing && !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            clicked => { AppLogic.sync-watchdog-limits(); }
+                        }
+                    }
+                }
+            }
         }
 
         Divider { }
@@ -129,11 +215,22 @@ export component SafetyTab inherits VerticalLayout {
             spacing: 10px;
             alignment: start;
 
-            Text {
-                text: "Layer 3 — Daily Forced Stop (Cloud Safety Net)";
-                color: Theme.text-primary;
-                font-size: Theme.font-body;
-                font-weight: 700;
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                Text {
+                    text: "Layer 3 — Daily Forced Stop (Cloud Safety Net)";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-body;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                if AppState.active-target-name != "" : TargetBadge {
+                    text: "Target: \{AppState.active-target-name}";
+                    selected: AppState.active-target-is-selected;
+                }
             }
             Text {
                 text: AppState.provider-index == 0
@@ -579,10 +676,29 @@ export component SafetyTab inherits VerticalLayout {
                     }
                 }
 
-                StatusPill {
-                    text: item.status;
-                    accent: item.warn ? Theme.accent-amber : Theme.accent-green;
-                    bg: item.warn ? Theme.accent-amber-soft : Theme.accent-green-soft;
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: end;
+
+                    StatusPill {
+                        text: item.status;
+                        accent: item.warn ? Theme.accent-amber : Theme.accent-green;
+                        bg: item.warn ? Theme.accent-amber-soft : Theme.accent-green-soft;
+                    }
+
+                    if item.can-delete : ActionButton {
+                        text: "Delete";
+                        variant: "danger";
+                        compact: true;
+                        enabled: !AppState.busy && AppState.backend-ok;
+                        clicked => {
+                            if (item.kind == "Snapshot") {
+                                AppLogic.open-delete-snapshot-modal(item.name, item.detail);
+                            } else {
+                                AppLogic.open-delete-disk-modal(item.name, item.location, item.detail);
+                            }
+                        }
+                    }
                 }
             }
         }

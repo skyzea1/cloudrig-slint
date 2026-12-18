@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
 
 type rewriteTransport struct {
@@ -1171,7 +1173,9 @@ func TestBuildWindowsBootstrapScriptInstallsWatchdog(t *testing.T) {
 		`$rxThreshold = [int64]10485760`,
 		`-band 1024`,
 		`$bootGrace = 20`,
-		`shutdown.exe /s /t 0 /f`,
+		`msg.exe *`,
+		`shutdown.exe /s /t 120`,
+		`shutdown.exe /a`,
 	}
 	for _, want := range required {
 		if !strings.Contains(script, want) {
@@ -1936,7 +1940,9 @@ func TestBuildStartupScriptDisplayMatching(t *testing.T) {
 			"GAME_FPS":           "120",
 		},
 	}
-	script, err := BuildStartupScript(env)
+	script, err := buildStartupScript(env, func() (stream.DisplayMode, error) {
+		return stream.DisplayMode{}, errors.New("headless test runner")
+	})
 	if err != nil {
 		t.Fatalf("BuildStartupScript failed: %v", err)
 	}
@@ -1944,10 +1950,12 @@ func TestBuildStartupScriptDisplayMatching(t *testing.T) {
 		`export CLOUDRIG_GAME_RES='1920x1080'`,
 		`export CLOUDRIG_GAME_FPS='120'`,
 		`options nvidia-drm modeset=0`,
-		`VertRefresh     30.0 - 240.0`,
-		`VIRTUAL_W=5120`,
-		`VIRTUAL_H=2160`,
-		`global_prep_cmd = [{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}]`,
+		`VertRefresh     24.0 - 240.0`,
+		`VIRTUAL_W=7680`,
+		`VIRTUAL_H=4320`,
+		`CLOUDRIG_PREP_ENTRY='{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}'`,
+		`global_prep_cmd = [${CLOUDRIG_PREP_ENTRY}]`,
+		`elif ! grep -q '/usr/local/bin/cloudrig-display-switch.sh' "$SUNSHINE_CONF"; then`,
 		`SUNSHINE_CLIENT_WIDTH`,
 		`SUNSHINE_CLIENT_HEIGHT`,
 		`SUNSHINE_CLIENT_FPS`,
@@ -1996,9 +2004,21 @@ func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
 		`<width>1920</width><height>1200</height>`,
 		`<width>3440</width><height>1440</height>`,
 		`<width>2880</width><height>1800</height>`,
+		`C:\ProgramData\CloudRig\vdd-sync.ps1`,
+		`Global\CloudRigVddSync`,
+		`P $env:SUNSHINE_CLIENT_WIDTH 640 7680`,
+		`P $env:SUNSHINE_CLIENT_HEIGHT 480 4320`,
+		`P $env:SUNSHINE_CLIENT_FPS 24 240`,
+		`if($hasRes -and $hasFps){exit 0}`,
+		`[IO.File]::Replace($tp,$xp,$null)`,
+		`Disable-PnpDevice -InstanceId`,
+		`Enable-PnpDevice -InstanceId`,
 		`dd_configuration_option = ensure_only_display`,
 		`dd_resolution_option = auto`,
 		`dd_refresh_rate_option = auto`,
+		`global_prep_cmd = [{"do":"powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\vdd-sync.ps1","undo":"","elevated":"true"}]`,
+		`<logging>true</logging>`,
+		`<debuglogging>false</debuglogging>`,
 	}
 	for _, s := range wantSubstrings {
 		if !strings.Contains(script, s) {
@@ -2010,6 +2030,13 @@ func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
 	}
 	if strings.Contains(script, "24.12.24/Virtual.Display.Driver-v24.12.24-setup-x64.exe") {
 		t.Errorf("BuildWindowsBootstrapScript still uses removed 24.12.24 .exe installer URL")
+	}
+
+	// Verify VDD PnP reload appears after initial vdd_settings.xml creation.
+	xmlIdx := strings.Index(script, `Set-Content -Path 'C:\VirtualDisplayDriver\vdd_settings.xml'`)
+	reloadIdx := strings.Index(script, `Get-PnpDevice -Class Display`)
+	if xmlIdx == -1 || reloadIdx == -1 || reloadIdx <= xmlIdx {
+		t.Errorf("expected VDD PnP reload after vdd_settings.xml creation (xmlIdx=%d, reloadIdx=%d)", xmlIdx, reloadIdx)
 	}
 }
 
@@ -4304,6 +4331,301 @@ func TestBuildStartupScriptNormalizesLF(t *testing.T) {
 	if strings.Contains(script, "\r\n") {
 		t.Fatalf("expected BuildStartupScript to normalize CRLF to LF, found \\r\\n in output")
 	}
+}
+
+func TestSyncWatchdogMetadataAndStartInstance(t *testing.T) {
+	var setCalls int
+	var gotFingerprint string
+	var gotItems []gceMetadataItem
+	var callOrder []string
+
+	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box":
+			callOrder = append(callOrder, "get")
+			fp := "fp-1"
+			if setCalls > 0 {
+				fp = "fp-2"
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status": "TERMINATED",
+				"metadata": map[string]any{
+					"fingerprint": fp,
+					"items": []map[string]string{
+						{"key": "startup-script", "value": "#!/usr/bin/env bash\necho hi"},
+						{"key": WatchdogConfigMetadataKey, "value": `{"IDLE_LIMIT":15,"MAX_SESSION_HOURS":6,"BOOT_GRACE":20}`},
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box/setMetadata":
+			callOrder = append(callOrder, "setMetadata")
+			setCalls++
+			var body gceMetadata
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode setMetadata body: %v", err)
+			}
+			gotFingerprint = body.Fingerprint
+			gotItems = body.Items
+			if setCalls == 1 {
+				http.Error(w, "stale fingerprint", http.StatusPreconditionFailed)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-meta"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box/start":
+			callOrder = append(callOrder, "start")
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-start"})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op", "status": "DONE"})
+		default:
+			http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+		}
+	})
+	c.Zone = "asia-southeast1-b"
+	c.Env = &config.Env{
+		Values: map[string]string{
+			"GAME_IDLE_MIN":          "10",
+			"GAME_MAX_SESSION_HOURS": "4",
+		},
+	}
+
+	if err := c.StartInstance(context.Background(), "cloudrig-box"); err != nil {
+		t.Fatalf("StartInstance() error = %v", err)
+	}
+	if setCalls != 2 {
+		t.Fatalf("expected 2 setMetadata calls (1 retry on 412), got %d", setCalls)
+	}
+	if gotFingerprint != "fp-2" {
+		t.Fatalf("expected retried fingerprint fp-2, got %q", gotFingerprint)
+	}
+	if len(gotItems) != 2 {
+		t.Fatalf("expected 2 preserved metadata items, got %+v", gotItems)
+	}
+	var sawStartup, sawWatchdog bool
+	for _, it := range gotItems {
+		if it.Key == "startup-script" && strings.Contains(it.Value, "echo hi") {
+			sawStartup = true
+		}
+		if it.Key == WatchdogConfigMetadataKey && it.Value == `{"IDLE_LIMIT":10,"MAX_SESSION_HOURS":4,"BOOT_GRACE":20}` {
+			sawWatchdog = true
+		}
+	}
+	if !sawStartup || !sawWatchdog {
+		t.Fatalf("expected both startup-script and updated watchdog config, got %+v", gotItems)
+	}
+	idxSet := slices.Index(callOrder, "setMetadata")
+	idxStart := slices.Index(callOrder, "start")
+	if idxSet < 0 || idxStart < 0 || idxSet > idxStart {
+		t.Fatalf("expected setMetadata before start, got order %v", callOrder)
+	}
+}
+
+func TestBuildWindowsWatchdogScriptPollsMetadataWithValidation(t *testing.T) {
+	script := BuildWindowsWatchdogScript()
+	for _, want := range []string{
+		"http://169.254.169.254/computeMetadata/v1/instance/attributes/cloudrig-watchdog-config",
+		"http://169.254.169.254/latest/api/token",
+		"http://169.254.169.254/latest/meta-data/tags/instance/CloudRigIdleMin",
+		"http://169.254.169.254/latest/meta-data/tags/instance/CloudRigMaxSessionHours",
+		"-TimeoutSec 2",
+		`-match '^\d+$'`,
+		"Set-Content -Path $confPath -Value $refreshedJson",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("BuildWindowsWatchdogScript() missing expected snippet %q", want)
+		}
+	}
+}
+
+func TestBootstrapRefreshesWatchdogConfBeforeReadyExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash test runs on Unix")
+	}
+	script, err := BuildStartupScript(&config.Env{
+		Values: map[string]string{
+			"GAME_IDLE_MIN":          "10",
+			"GAME_MAX_SESSION_HOURS": "3",
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildStartupScript: %v", err)
+	}
+	startIdx := strings.Index(script, `READY_FILE="/var/lib/cloudrig/cloudrig-ready"`)
+	endIdx := strings.Index(script, "export DEBIAN_FRONTEND=noninteractive")
+	if startIdx == -1 || endIdx == -1 || startIdx >= endIdx {
+		t.Fatalf("failed to locate bootstrap guard section")
+	}
+	tmpDir := t.TempDir()
+	readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+	confFile := filepath.Join(tmpDir, "cloudrig-watchdog.conf")
+	if err := os.WriteFile(readyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	section := strings.Replace(script[startIdx:endIdx], `READY_FILE="/var/lib/cloudrig/cloudrig-ready"`, `READY_FILE=`+shellSingleQuote(readyFile), 1)
+	section = strings.Replace(section, "\n  mount_games_disk\n", "\n  :\n", 1)
+	cmd := exec.Command("bash", "-euo", "pipefail", "-c", section+"\necho SHOULD_NOT_RUN\n")
+	cmd.Env = append(os.Environ(),
+		"CLOUDRIG_WATCHDOG_CONF="+confFile,
+		"CLOUDRIG_IDLE_MIN=10",
+		"CLOUDRIG_MAX_SESSION_HOURS=3",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash guard failed: %v\noutput: %s", err, out)
+	}
+	if strings.Contains(string(out), "SHOULD_NOT_RUN") {
+		t.Fatalf("expected early exit when ready file exists, got:\n%s", out)
+	}
+	gotConf, err := os.ReadFile(confFile)
+	if err != nil {
+		t.Fatalf("expected watchdog conf to be written before ready exit: %v", err)
+	}
+	confStr := string(gotConf)
+	if !strings.Contains(confStr, "IDLE_LIMIT='10'") || !strings.Contains(confStr, "MAX_SESSION_HOURS='3'") {
+		t.Fatalf("unexpected refreshed watchdog conf:\n%s", confStr)
+	}
+}
+
+func TestCreateInstancePerVMTailscaleHostnamesAndLabels(t *testing.T) {
+	provision := func(t *testing.T, vmName, osMode, customImg string) (labelHost string, metadata map[string]string) {
+		t.Helper()
+		metadata = map[string]string{}
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/instances") {
+				var body struct {
+					Labels   map[string]string `json:"labels"`
+					Metadata struct {
+						Items []struct {
+							Key   string `json:"key"`
+							Value string `json:"value"`
+						} `json:"items"`
+					} `json:"metadata"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Fatalf("decode create payload: %v", err)
+				}
+				labelHost = body.Labels[tailscaleHostnameLabelKey]
+				for _, item := range body.Metadata.Items {
+					metadata[item.Key] = item.Value
+				}
+				return jsonResponse(http.StatusOK, `{"name":"op-create","status":"DONE"}`), nil
+			}
+			if strings.Contains(req.URL.Path, "/acceleratorTypes/") {
+				return jsonResponse(http.StatusOK, `{"name":"nvidia-tesla-t4","maximumCardsPerInstance":4}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"name":"op-create","status":"DONE"}`), nil
+		})
+		c.Zone = "us-central1-a"
+
+		env := &config.Env{
+			Values: map[string]string{
+				"GCP_PROJECT":            "demo-proj",
+				"GCP_ZONE":               "us-central1-a",
+				"GCP_INSTANCE_NAME":      vmName,
+				"GCP_MACHINE_TYPE":       "g2-standard-4",
+				"GCP_DISK_GB":            "60",
+				"GCP_GAMES_DISK_GB":      "0",
+				"GCP_DISK_TYPE":          "pd-balanced",
+				"GCP_NETWORK_TIER":       "STANDARD",
+				"GCP_SPOT":               "1",
+				"VM_OS_MODE":             osMode,
+				"GCP_CUSTOM_IMAGE":       customImg,
+				"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+				"TAILSCALE_HOSTNAME":     "cloudrig-box",
+				"SUNSHINE_USER":          "cloudrig",
+				"SUNSHINE_PASS":          "StrongPass123!@#",
+				"WIN_PASSWORD":           "StrongWin123!@#",
+				"GAME_IDLE_MIN":          "15",
+				"GAME_MAX_SESSION_HOURS": "6",
+				"GAME_RES":               "1920x1080",
+				"GAME_FPS":               "60",
+			},
+		}
+		if err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{}); err != nil {
+			t.Fatalf("CreateInstanceWithOptions(%s, %s) failed: %v", vmName, osMode, err)
+		}
+		return labelHost, metadata
+	}
+
+	// Linux VMs get distinct labels and startup-script CLOUDRIG_TS_HOSTNAME values.
+	l1, m1 := provision(t, "rig-one", "linux", "")
+	l2, m2 := provision(t, "rig-two", "linux", "")
+	if l1 != "cloudrig-box-rig-one" || l2 != "cloudrig-box-rig-two" {
+		t.Fatalf("unexpected Linux labels: (%q, %q)", l1, l2)
+	}
+	if !strings.Contains(m1["startup-script"], "export CLOUDRIG_TS_HOSTNAME='cloudrig-box-rig-one'") {
+		t.Fatalf("Linux VM1 startup-script missing derived hostname")
+	}
+	if !strings.Contains(m2["startup-script"], "export CLOUDRIG_TS_HOSTNAME='cloudrig-box-rig-two'") {
+		t.Fatalf("Linux VM2 startup-script missing derived hostname")
+	}
+
+	// Windows reinstall VMs get distinct labels and base64-encoded hostnames in windows-startup-script-ps1.
+	w1, wm1 := provision(t, "win-one", "windows", "")
+	w2, wm2 := provision(t, "win-two", "windows", "")
+	if w1 != "cloudrig-box-win-one" || w2 != "cloudrig-box-win-two" {
+		t.Fatalf("unexpected Windows reinstall labels: (%q, %q)", w1, w2)
+	}
+	if !strings.Contains(wm1["windows-startup-script-ps1"], base64.StdEncoding.EncodeToString([]byte("cloudrig-box-win-one"))) {
+		t.Fatalf("Windows VM1 bootstrap script missing derived hostname")
+	}
+	if !strings.Contains(wm2["windows-startup-script-ps1"], base64.StdEncoding.EncodeToString([]byte("cloudrig-box-win-two"))) {
+		t.Fatalf("Windows VM2 bootstrap script missing derived hostname")
+	}
+
+	// Windows custom image VMs also get distinct labels and boot script hostnames.
+	cw1, cwm1 := provision(t, "win-baked", "windows", "my-custom-win11")
+	if cw1 != "cloudrig-box-win-baked" {
+		t.Fatalf("unexpected custom image label: %q", cw1)
+	}
+	if !strings.Contains(cwm1["windows-startup-script-ps1"], base64.StdEncoding.EncodeToString([]byte("cloudrig-box-win-baked"))) {
+		t.Fatalf("Windows custom image boot script missing derived hostname")
+	}
+}
+
+func TestGetStatusTailscaleHostnameLabelAndLegacyFallback(t *testing.T) {
+	t.Run("reads tailscale-hostname label", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{
+				"name": "rig-two",
+				"status": "RUNNING",
+				"machineType": "zones/us-central1-a/machineTypes/g2-standard-4",
+				"labels": {"managed-by": "cloudrig-slint", "tailscale-hostname": "cloudrig-box-rig-two"},
+				"networkInterfaces": [{"networkIP": "10.0.0.2", "accessConfigs": [{"natIP": "34.1.2.3"}]}]
+			}`), nil
+		})
+		c.Zone = "us-central1-a"
+		c.DefaultTailscaleHostname = "cloudrig-box"
+
+		st, err := c.GetStatus(context.Background(), "rig-two")
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if st.TailscaleHostname != "cloudrig-box-rig-two" {
+			t.Fatalf("TailscaleHostname = %q, want %q", st.TailscaleHostname, "cloudrig-box-rig-two")
+		}
+	})
+
+	t.Run("falls back to DefaultTailscaleHostname when label is absent", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{
+				"name": "legacy-rig",
+				"status": "RUNNING",
+				"machineType": "zones/us-central1-a/machineTypes/g2-standard-4",
+				"labels": {"managed-by": "cloudrig-slint"},
+				"networkInterfaces": [{"networkIP": "10.0.0.3", "accessConfigs": [{"natIP": "34.1.2.4"}]}]
+			}`), nil
+		})
+		c.Zone = "us-central1-a"
+		c.DefaultTailscaleHostname = "legacy-global-ts"
+
+		st, err := c.GetStatus(context.Background(), "legacy-rig")
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if st.TailscaleHostname != "legacy-global-ts" {
+			t.Fatalf("TailscaleHostname = %q, want %q", st.TailscaleHostname, "legacy-global-ts")
+		}
+	})
 }
 
 func TestRestoreGamesDiskFromSnapshotPreflight(t *testing.T) {
@@ -6804,8 +7126,8 @@ func TestBuildStartupScriptExpectGamesDiskAndEBSFiltering(t *testing.T) {
 		t.Skip("bash not available")
 	}
 
-	startMarker := "# 3. Mount persistent secondary games disk"
-	endMarker := "# 4. Install full desktop/graphics NVIDIA driver"
+	startMarker := "# 4. Mount persistent secondary games disk"
+	endMarker := "# 5. Install full desktop/graphics NVIDIA driver"
 	startIdx := strings.Index(script, startMarker)
 	endIdx := strings.Index(script, endMarker)
 	if startIdx < 0 || endIdx <= startIdx {
@@ -7032,4 +7354,267 @@ func TestBuildWindowsBootstrapScriptGamesDiskFiltering(t *testing.T) {
 	if !strings.Contains(gcpPS, "*EC2 NVMe Instance Storage*") {
 		t.Fatalf("expected GCP Windows bootstrap to still guard against ephemeral Instance Storage")
 	}
+}
+
+func TestResolveInstanceAndDiskZoneNormalizeAny(t *testing.T) {
+	t.Run("ResolveInstanceZone normalizes case-insensitive any", func(t *testing.T) {
+		for _, rawZone := range []string{"any", "ANY", "  Any  "} {
+			var seenPaths []string
+			c := newTestClient(func(req *http.Request) (*http.Response, error) {
+				seenPaths = append(seenPaths, req.URL.Path)
+				if strings.Contains(req.URL.Path, "/zones/any") || strings.Contains(req.URL.Path, "/zones/ANY") {
+					t.Fatalf("unexpected literal any zone in request path: %s", req.URL.Path)
+				}
+				if strings.HasSuffix(req.URL.Path, "/aggregated/instances") {
+					return jsonResponse(http.StatusOK, `{
+						"items": {
+							"zones/asia-southeast1-b": {
+								"instances": [{"name": "secondary-vm", "zone": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/asia-southeast1-b"}]
+							}
+						}
+					}`), nil
+				}
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+				return nil, nil
+			})
+			c.Zone = rawZone
+			c.Region = ""
+
+			gotZone, err := c.ResolveInstanceZone(context.Background(), "secondary-vm")
+			if err != nil {
+				t.Fatalf("ResolveInstanceZone(%q) error: %v", rawZone, err)
+			}
+			if gotZone != "asia-southeast1-b" || c.Zone != "asia-southeast1-b" {
+				t.Fatalf("ResolveInstanceZone(%q) = %q (c.Zone=%q), want asia-southeast1-b", rawZone, gotZone, c.Zone)
+			}
+			if len(seenPaths) != 1 || !strings.HasSuffix(seenPaths[0], "/aggregated/instances") {
+				t.Fatalf("expected aggregated instances lookup, got paths %v", seenPaths)
+			}
+		}
+	})
+
+	t.Run("ResolveDiskZone normalizes case-insensitive any", func(t *testing.T) {
+		for _, rawZone := range []string{"any", "ANY", "  Any  "} {
+			var seenPaths []string
+			c := newTestClient(func(req *http.Request) (*http.Response, error) {
+				seenPaths = append(seenPaths, req.URL.Path)
+				if strings.Contains(req.URL.Path, "/zones/any") || strings.Contains(req.URL.Path, "/zones/ANY") {
+					t.Fatalf("unexpected literal any zone in request path: %s", req.URL.Path)
+				}
+				if strings.HasSuffix(req.URL.Path, "/aggregated/disks") {
+					return jsonResponse(http.StatusOK, `{
+						"items": {
+							"zones/us-central1-a": {
+								"disks": [{"name": "secondary-vm-games", "zone": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/us-central1-a"}]
+							}
+						}
+					}`), nil
+				}
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+				return nil, nil
+			})
+			c.Zone = rawZone
+			c.Region = ""
+
+			gotZone, err := c.ResolveDiskZone(context.Background(), "secondary-vm-games")
+			if err != nil {
+				t.Fatalf("ResolveDiskZone(%q) error: %v", rawZone, err)
+			}
+			if gotZone != "us-central1-a" || c.Zone != "us-central1-a" {
+				t.Fatalf("ResolveDiskZone(%q) = %q (c.Zone=%q), want us-central1-a", rawZone, gotZone, c.Zone)
+			}
+			if len(seenPaths) != 1 || !strings.HasSuffix(seenPaths[0], "/aggregated/disks") {
+				t.Fatalf("expected aggregated disks lookup, got paths %v", seenPaths)
+			}
+		}
+	})
+
+	t.Run("GetStatus normalizes literal any zone via resolveInstanceZone", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(strings.ToLower(req.URL.Path), "/zones/any") {
+				t.Fatalf("unexpected literal any zone in request path: %s", req.URL.Path)
+			}
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/aggregated/instances"):
+				return jsonResponse(http.StatusOK, `{
+					"items": {
+						"zones/asia-southeast1-c": {
+							"instances": [{"name": "secondary-vm", "zone": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/asia-southeast1-c"}]
+						}
+					}
+				}`), nil
+			case strings.HasSuffix(req.URL.Path, "/zones/asia-southeast1-c/instances/secondary-vm"):
+				return jsonResponse(http.StatusOK, `{
+					"name": "secondary-vm",
+					"status": "RUNNING",
+					"machineType": "zones/asia-southeast1-c/machineTypes/g2-standard-4"
+				}`), nil
+			case strings.Contains(req.URL.Path, "/skus"):
+				return jsonResponse(http.StatusOK, `{"skus":[]}`), nil
+			default:
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+				return nil, nil
+			}
+		})
+		c.Zone = "ANY"
+		c.Region = ""
+
+		st, err := c.GetStatus(context.Background(), "secondary-vm")
+		if err != nil {
+			t.Fatalf("GetStatus() error: %v", err)
+		}
+		if !st.Exists || st.Zone != "asia-southeast1-c" {
+			t.Fatalf("unexpected status: %+v", st)
+		}
+	})
+}
+
+func TestLinuxWatchdogGraceWarningsAndCancellation(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+			"TAILSCALE_HOSTNAME":     "cloudrig-box",
+			"GAME_IDLE_MIN":          "15",
+			"GAME_MAX_SESSION_HOURS": "6",
+			"SUNSHINE_USER":          "cloudrig",
+			"SUNSHINE_PASS":          "secret",
+			"GAME_RES":               "1920x1080",
+		},
+	}
+	script, err := BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript failed: %v", err)
+	}
+
+	const startMarker = "cat << 'WATCHDOG_EOF' > /usr/local/bin/cloudrig-idle-watchdog.sh\n"
+	const endMarker = "\nWATCHDOG_EOF\n"
+	start := strings.Index(script, startMarker)
+	end := strings.Index(script, endMarker)
+	if start < 0 || end <= start {
+		t.Fatalf("failed to extract embedded Linux watchdog script")
+	}
+	watchdog := script[start+len(startMarker) : end]
+
+	wantSubstrings := []string{
+		"DISPLAY=:0",
+		"runuser -u gamer",
+		"notify-send",
+		`wall "CloudRig: $msg"`,
+		"/sbin/shutdown -h +2",
+		"/sbin/shutdown -c",
+		"$STATE/pending_max",
+		"$STATE/warned_max",
+		"$STATE/pending_idle",
+		"$STATE/warned_idle",
+		"max_sec - 300",
+		"IDLE_LIMIT - 2",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(watchdog, want) {
+			t.Errorf("Linux watchdog script missing expected substring %q", want)
+		}
+	}
+	if strings.Contains(watchdog, "/sbin/shutdown -h now") {
+		t.Errorf("Linux watchdog script must not use immediate '/sbin/shutdown -h now'")
+	}
+
+	if runtime.GOOS != "windows" {
+		if bashPath, err := exec.LookPath("bash"); err == nil {
+			cmd := exec.Command(bashPath, "-n")
+			cmd.Stdin = strings.NewReader(watchdog)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("bash -n syntax check failed for Linux watchdog: %v\n%s", err, out)
+			}
+		}
+	}
+}
+
+func TestWindowsWatchdogGraceWarnings(t *testing.T) {
+	body := BuildWindowsWatchdogScript()
+	wantSubstrings := []string{
+		"function Send-WatchdogWarning",
+		`& msg.exe * /TIME:120 "CloudRig: $msg"`,
+		`& shutdown.exe /s /t 120 /d p:4:1 /c "cloudrig max session cap"`,
+		`& shutdown.exe /s /t 120 /d p:4:1 /c "cloudrig idle watchdog"`,
+		`& shutdown.exe /a`,
+		"$pendingMaxFile",
+		"$warnedMaxFile",
+		"$pendingIdleFile",
+		"$warnedIdleFile",
+		"($maxSec - 300)",
+		"($idleLimit - 2)",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(body, want) {
+			t.Errorf("BuildWindowsWatchdogScript missing expected substring %q", want)
+		}
+	}
+	if strings.Contains(body, "/t 0 /f") {
+		t.Errorf("BuildWindowsWatchdogScript must not use immediate '/t 0 /f' shutdown")
+	}
+}
+
+func TestBuildVDDSettingsPayloadAutoAndExpandedPresets(t *testing.T) {
+	t.Run("expanded default catalog includes modern laptop, tall, and ultrawide presets", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "1920x1080",
+			"GAME_FPS": "60",
+		}}
+		xmlOut, optOut := buildVDDSettingsPayload(env, func() (stream.DisplayMode, error) {
+			t.Fatalf("detect should not be called when GAME_RES and GAME_FPS are explicit")
+			return stream.DisplayMode{}, errors.New("unavailable")
+		})
+		for _, want := range []string{
+			`<width>2880</width><height>1800</height>`,
+			`<width>3024</width><height>1964</height>`,
+			`<width>3840</width><height>2400</height>`,
+			`<width>5120</width><height>1440</height>`,
+			`<width>5120</width><height>2880</height>`,
+		} {
+			if !strings.Contains(xmlOut, want) {
+				t.Errorf("vdd_settings.xml missing expanded preset %q", want)
+			}
+		}
+		if !strings.Contains(optOut, "3024, 1964, 60") || !strings.Contains(optOut, "5120, 2880, 60") {
+			t.Errorf("option.txt missing expanded presets")
+		}
+	})
+
+	t.Run("GAME_RES=auto with explicit GAME_FPS seeds detected resolution without overriding FPS", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "60",
+		}}
+		xmlOut, optOut := buildVDDSettingsPayload(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 2256, Height: 1504, RefreshHz: 75}, nil
+		})
+		if !strings.Contains(xmlOut, `<width>2256</width><height>1504</height>`) {
+			t.Errorf("expected detected 2256x1504 seeded in vdd_settings.xml")
+		}
+		if !strings.Contains(optOut, "2256, 1504, 60") {
+			t.Errorf("expected detected 2256x1504 seeded in option.txt")
+		}
+		if strings.Contains(xmlOut, `<g_refresh_rate>75</g_refresh_rate>`) {
+			t.Errorf("did not expect detected 75 Hz refresh rate when GAME_FPS is explicit 60")
+		}
+	})
+
+	t.Run("GAME_RES=auto with GAME_FPS=auto seeds both detected resolution and refresh rate", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "auto",
+		}}
+		xmlOut, optOut := buildVDDSettingsPayload(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 2256, Height: 1504, RefreshHz: 75}, nil
+		})
+		if !strings.Contains(xmlOut, `<width>2256</width><height>1504</height>`) {
+			t.Errorf("expected detected 2256x1504 seeded in vdd_settings.xml")
+		}
+		if !strings.Contains(xmlOut, `<g_refresh_rate>75</g_refresh_rate>`) {
+			t.Errorf("expected detected 75 Hz refresh rate seeded in vdd_settings.xml")
+		}
+		if !strings.Contains(optOut, "2256, 1504, 75") {
+			t.Errorf("expected detected 2256x1504@75 seeded in option.txt")
+		}
+	})
 }

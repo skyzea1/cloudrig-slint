@@ -96,9 +96,9 @@ DP-1 connected primary 3440x1440+1920+0
    3440x1440    144.00*+ 120.00   60.00
    2560x1440     60.00
 `
-	mode, ok := parseXrandrOutput(sample)
-	if !ok {
-		t.Fatalf("expected primary display detected")
+	mode, err := parseXrandrOutput(sample)
+	if err != nil {
+		t.Fatalf("expected primary display detected, got error: %v", err)
 	}
 	if mode.Width != 3440 || mode.Height != 1440 || mode.RefreshHz != 144 {
 		t.Fatalf("got %+v, want 3440x1440@144", mode)
@@ -109,9 +109,9 @@ DP-1 connected primary 3440x1440+1920+0
 eDP-1 connected 1920x1200+0+0
    1920x1200     59.95*+
 `
-	mode, ok = parseXrandrOutput(noPrimary)
-	if !ok {
-		t.Fatalf("expected fallback connected display detected")
+	mode, err = parseXrandrOutput(noPrimary)
+	if err != nil {
+		t.Fatalf("expected fallback connected display detected, got error: %v", err)
 	}
 	if mode.Width != 1920 || mode.Height != 1200 || mode.RefreshHz != 60 {
 		t.Fatalf("got %+v, want 1920x1200@60", mode)
@@ -153,6 +153,10 @@ func TestMain(m *testing.M) {
 		tool := strings.TrimSuffix(strings.ToLower(filepath.Base(os.Args[0])), ".exe")
 		switch tool {
 		case "tailscale":
+			if len(os.Args) >= 2 && os.Args[1] == "status" {
+				fmt.Fprintln(os.Stdout, `{"BackendState":"Running"}`)
+				os.Exit(0)
+			}
 			fmt.Fprintln(os.Stdout, "1.82.0")
 			os.Exit(0)
 		case "gcloud":
@@ -411,6 +415,51 @@ printf '\n' >> "$MOCK_ML_LOG"
 	if !strings.Contains(string(rawLog), "[stream] [100.64.0.42] [Desktop]") {
 		t.Fatalf("unexpected moonlight argv log:\n%s", string(rawLog))
 	}
+}
+
+func TestLaunchMoonlightGUIMissingBinary(t *testing.T) {
+	orig := findMoonlightFunc
+	t.Cleanup(func() { findMoonlightFunc = orig })
+	findMoonlightFunc = func() string { return "" }
+
+	err := LaunchMoonlightGUI()
+	if err == nil {
+		t.Fatal("expected error when moonlight binary is missing")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Fatalf("expected 'not found' error, got %q", err.Error())
+	}
+}
+
+func TestLaunchMoonlightGUIStartsWithoutStreamArgs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock used in Linux/macOS test environment")
+	}
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "gui-args.txt")
+	mockBin := filepath.Join(dir, "moonlight")
+	script := "#!/bin/sh\nprintf 'ARGC=%d\\n' \"$#\" > \"" + outPath + "\"\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write mock moonlight: %v", err)
+	}
+	orig := findMoonlightFunc
+	t.Cleanup(func() { findMoonlightFunc = orig })
+	findMoonlightFunc = func() string { return mockBin }
+
+	if err := LaunchMoonlightGUI(); err != nil {
+		t.Fatalf("LaunchMoonlightGUI failed: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(outPath); err == nil && strings.TrimSpace(string(data)) != "" {
+			if strings.TrimSpace(string(data)) != "ARGC=0" {
+				t.Fatalf("expected zero args to Moonlight GUI, got %q", strings.TrimSpace(string(data)))
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for mock Moonlight GUI script output at %s", outPath)
 }
 
 func flagValue(args []string, flag string) (string, bool) {
@@ -1572,6 +1621,9 @@ func TestStreamRuntimeCheckDepsConcurrent(t *testing.T) {
 			case "/opt/moonlight/Moonlight":
 				return nil, nil
 			case "/usr/bin/tailscale":
+				if len(args) > 0 && args[0] == "status" {
+					return []byte(`{"BackendState":"Running"}`), nil
+				}
 				return []byte("1.80.0"), nil
 			case "/usr/bin/aws":
 				return []byte("ModuleNotFoundError: No module named 'awscli'"), errors.New("exit status 1")
@@ -1610,5 +1662,86 @@ func TestStreamRuntimeCheckDepsConcurrent(t *testing.T) {
 	}
 	if !deps[4].Installed || deps[4].Broken {
 		t.Errorf("unexpected ssh status: %+v", deps[4])
+	}
+}
+func TestCheckDepsTailscaleLoginState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock used in Linux/macOS test environment")
+	}
+
+	cases := []struct {
+		name          string
+		statusScript  string
+		wantInstalled bool
+		wantBroken    bool
+		wantErrSubstr string
+	}{
+		{
+			name:          "running marks tailscale healthy",
+			statusScript:  `echo '{"BackendState":"Running"}'`,
+			wantInstalled: true,
+			wantBroken:    false,
+		},
+		{
+			name:          "NeedsLogin exit 0 marks tailscale broken with sign-in hint",
+			statusScript:  `echo '{"BackendState":"NeedsLogin"}'`,
+			wantInstalled: true,
+			wantBroken:    true,
+			wantErrSubstr: "sign in",
+		},
+		{
+			name:          "NeedsLogin exit 1 still parses JSON and marks broken",
+			statusScript:  `echo '{"BackendState":"NeedsLogin"}'; exit 1`,
+			wantInstalled: true,
+			wantBroken:    true,
+			wantErrSubstr: "NeedsLogin",
+		},
+		{
+			name:          "Stopped marks tailscale broken",
+			statusScript:  `echo '{"BackendState":"Stopped"}'`,
+			wantInstalled: true,
+			wantBroken:    true,
+			wantErrSubstr: "stopped",
+		},
+		{
+			name:          "daemon unreachable marks tailscale broken",
+			statusScript:  `echo 'failed to connect to local tailscaled' >&2; exit 1`,
+			wantInstalled: true,
+			wantBroken:    true,
+			wantErrSubstr: "sign in",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mockBin := filepath.Join(dir, "tailscale")
+			script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"1.78.0\"\n  exit 0\nfi\nif [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n  " + tc.statusScript + "\n  exit $?\nfi\nexit 1\n"
+			if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+				t.Fatalf("write mock tailscale: %v", err)
+			}
+			t.Setenv("PATH", dir)
+
+			deps := CheckDeps(context.Background())
+			var tsDep *DepStatus
+			for i := range deps {
+				if deps[i].Name == "tailscale" {
+					tsDep = &deps[i]
+					break
+				}
+			}
+			if tsDep == nil {
+				t.Fatal("tailscale entry missing from CheckDeps result")
+			}
+			if tsDep.Installed != tc.wantInstalled {
+				t.Fatalf("Installed = %v, want %v (dep=%+v)", tsDep.Installed, tc.wantInstalled, *tsDep)
+			}
+			if tsDep.Broken != tc.wantBroken {
+				t.Fatalf("Broken = %v, want %v (dep=%+v)", tsDep.Broken, tc.wantBroken, *tsDep)
+			}
+			if tc.wantErrSubstr != "" && !strings.Contains(strings.ToLower(tsDep.Error), strings.ToLower(tc.wantErrSubstr)) {
+				t.Fatalf("Error = %q, want substring %q", tsDep.Error, tc.wantErrSubstr)
+			}
+		})
 	}
 }

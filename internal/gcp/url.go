@@ -48,6 +48,7 @@ var knownComputeLiterals = map[string]bool{
 	"createSnapshot":         true,
 	"addResourcePolicies":    true,
 	"removeResourcePolicies": true,
+	"setMetadata":            true,
 }
 
 func validateProjectID(project string) error {
