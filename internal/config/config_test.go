@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -163,14 +164,14 @@ func TestValidateGameResAndFPS(t *testing.T) {
 		}
 	}
 
-	validFPS := []string{"24", "30", "60", "90", "120", "144", "165", "240"}
+	validFPS := []string{"auto", "AUTO", "24", "30", "60", "90", "120", "144", "165", "240"}
 	for _, f := range validFPS {
 		if msg := Validate("GAME_FPS", f); msg != "" {
 			t.Errorf("expected GAME_FPS=%q valid, got %q", f, msg)
 		}
 	}
 
-	invalidFPS := []string{"", "0", "23", "241", "1000", "-60", "60.5", "60; id"}
+	invalidFPS := []string{"", "0", "23", "241", "1000", "-60", "+60", "060", "60.5", "60; id", "auto; id"}
 	for _, f := range invalidFPS {
 		if msg := Validate("GAME_FPS", f); msg == "" {
 			t.Errorf("expected GAME_FPS=%q rejected, got empty message", f)
@@ -185,6 +186,9 @@ func TestValidateGameResAndFPS(t *testing.T) {
 	}
 	if got := SanitizeResolution("1920x1080; rm -rf /", "1920x1080"); got != "1920x1080" {
 		t.Errorf("SanitizeResolution(injection) = %q, want 1920x1080", got)
+	}
+	if got := SanitizeFPS("auto", 60); got != 60 {
+		t.Errorf("SanitizeFPS(auto) = %d, want 60", got)
 	}
 	if got := SanitizeFPS("120", 60); got != 120 {
 		t.Errorf("SanitizeFPS(120) = %d, want 120", got)
@@ -812,6 +816,89 @@ func TestLoadAndSavePathsWithSpacesAndNonASCII(t *testing.T) {
 	}
 }
 
+func TestDeriveTailscaleHostname(t *testing.T) {
+	reRFC1123Lower := regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+	t.Run("single VM default matches prefix without stuttering", func(t *testing.T) {
+		got := DeriveTailscaleHostname("cloudrig-box", "cloudrig-box")
+		if got != "cloudrig-box" {
+			t.Fatalf("got %q, want %q", got, "cloudrig-box")
+		}
+	})
+
+	t.Run("distinct VMs produce distinct hostnames", func(t *testing.T) {
+		h1 := DeriveTailscaleHostname("cloudrig-box", "rig-a")
+		h2 := DeriveTailscaleHostname("cloudrig-box", "rig-b")
+		if h1 != "cloudrig-box-rig-a" || h2 != "cloudrig-box-rig-b" {
+			t.Fatalf("got (%q, %q), want (cloudrig-box-rig-a, cloudrig-box-rig-b)", h1, h2)
+		}
+		if h1 == h2 {
+			t.Fatalf("expected distinct hostnames for distinct VMs")
+		}
+	})
+
+	t.Run("sanitizes uppercase underscores spaces punctuation and empty prefix", func(t *testing.T) {
+		cases := []struct {
+			prefix string
+			vm     string
+			want   string
+		}{
+			{"CloudRig_Box", "My Gaming VM #2!", "cloudrig-box-my-gaming-vm-2"},
+			{"", "gpu-l4", "cloudrig-box-gpu-l4"},
+			{"---", "gpu-t4", "cloudrig-box-gpu-t4"},
+			{"rig.local", "win_11", "rig-local-win-11"},
+			{"cloudrig-box", "", "cloudrig-box"},
+		}
+		for _, tc := range cases {
+			got := DeriveTailscaleHostname(tc.prefix, tc.vm)
+			if got != tc.want {
+				t.Errorf("DeriveTailscaleHostname(%q, %q) = %q, want %q", tc.prefix, tc.vm, got, tc.want)
+			}
+			if !reRFC1123Lower.MatchString(got) {
+				t.Errorf("derived hostname %q violates RFC 1123 lowercase label rules", got)
+			}
+		}
+	})
+
+	t.Run("truncates over 63 chars with deterministic hash suffix", func(t *testing.T) {
+		longPrefix := "cloudrig-super-long-prefix-name-for-tailnet"
+		vm1 := "gaming-vm-with-a-very-long-instance-name-alpha"
+		vm2 := "gaming-vm-with-a-very-long-instance-name-beta"
+
+		h1a := DeriveTailscaleHostname(longPrefix, vm1)
+		h1b := DeriveTailscaleHostname(longPrefix, vm1)
+		h2 := DeriveTailscaleHostname(longPrefix, vm2)
+
+		if h1a != h1b {
+			t.Fatalf("expected deterministic output, got %q vs %q", h1a, h1b)
+		}
+		if h1a == h2 {
+			t.Fatalf("expected distinct truncated hostnames for distinct long VM names, both got %q", h1a)
+		}
+		for _, h := range []string{h1a, h2} {
+			if len(h) > 63 || len(h) == 0 {
+				t.Errorf("hostname %q length %d out of range [1,63]", h, len(h))
+			}
+			if !reRFC1123Lower.MatchString(h) {
+				t.Errorf("truncated hostname %q violates RFC 1123 lowercase label rules", h)
+			}
+		}
+	})
+
+	t.Run("non-alphanumeric VM names still produce valid distinct hostnames", func(t *testing.T) {
+		h1 := DeriveTailscaleHostname("cloudrig-box", "!!!")
+		h2 := DeriveTailscaleHostname("cloudrig-box", "???")
+		if h1 == h2 {
+			t.Fatalf("expected distinct hashed hostnames, both got %q", h1)
+		}
+		for _, h := range []string{h1, h2} {
+			if !reRFC1123Lower.MatchString(h) {
+				t.Errorf("hashed hostname %q violates RFC 1123 lowercase label rules", h)
+			}
+		}
+	})
+}
+
 func TestResolveEnvPathPrecedenceAndPortableMode(t *testing.T) {
 	base := t.TempDir()
 	cfgDir := filepath.Join(base, "AppData Roaming", "José Müller テスト")
@@ -976,6 +1063,39 @@ func TestValidateSafetySettings(t *testing.T) {
 				t.Fatalf("ValidateSafetySettings() error = %q, want prefix %q", err.Error(), tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestValidateOwnMAC(t *testing.T) {
+	valid := []string{
+		"",
+		"AA:BB:CC:DD:EE:FF",
+		"aa:bb:cc:dd:ee:ff",
+		"00-11-22-33-44-55",
+		"aabb.ccdd.eeff",
+	}
+	for _, mac := range valid {
+		if msg := Validate("OWN_MAC", mac); msg != "" {
+			t.Errorf("Validate(OWN_MAC, %q) = %q, want empty", mac, msg)
+		}
+	}
+
+	invalid := []string{
+		"not-a-mac",
+		"AA:BB:CC:DD:EE",
+		"AA:BB:CC:DD:EE:FF:00",
+		"AA:BB:CC:DD:EE:FF:00:11",
+		"GG:BB:CC:DD:EE:FF",
+		"AA:BB:CC:DD:EE:ZZ",
+		"192.168.1.50",
+	}
+	for _, mac := range invalid {
+		msg := Validate("OWN_MAC", mac)
+		if msg == "" {
+			t.Errorf("Validate(OWN_MAC, %q) = empty, want format error", mac)
+		} else if !strings.Contains(msg, "AA:BB:CC:DD:EE:FF") {
+			t.Errorf("Validate(OWN_MAC, %q) = %q, want format example AA:BB:CC:DD:EE:FF", mac, msg)
+		}
 	}
 }
 

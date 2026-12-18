@@ -110,6 +110,38 @@ pub fn validate_timezone(tz: &str) -> Option<String> {
     }
 }
 
+/// Validates an optional 6-byte Ethernet MAC address matching Go's `config.ValidateMAC`.
+/// Accepts empty values, colon-separated (`AA:BB:CC:DD:EE:FF`), hyphen-separated
+/// (`AA-BB-CC-DD-EE-FF`), and dot-separated (`AABB.CCDD.EEFF`) 6-byte hex MACs.
+pub fn validate_mac(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let valid_6_octets = |sep: char| -> bool {
+        let parts: Vec<&str> = trimmed.split(sep).collect();
+        parts.len() == 6
+            && parts
+                .iter()
+                .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let valid_3_groups = || -> bool {
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| p.len() == 4 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    if valid_6_octets(':') || valid_6_octets('-') || valid_3_groups() {
+        None
+    } else {
+        Some(
+            "Must be a valid 6-byte Ethernet MAC address (e.g. AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF)"
+                .to_string(),
+        )
+    }
+}
+
 const IANA_TIMEZONES: &[&str] = &[
     "Africa/Abidjan",
     "Africa/Accra",
@@ -856,6 +888,35 @@ mod tests {
             assert!(
                 seen_keys.contains(required),
                 "golden fixture missing required key {required}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mac_validation() {
+        for valid in [
+            "",
+            "AA:BB:CC:DD:EE:FF",
+            "aa:bb:cc:dd:ee:ff",
+            "00-11-22-33-44-55",
+            "aabb.ccdd.eeff",
+        ] {
+            assert!(validate_mac(valid).is_none(), "expected valid MAC: {valid}");
+        }
+        for invalid in [
+            "not-a-mac",
+            "AA:BB:CC:DD:EE",
+            "AA:BB:CC:DD:EE:FF:00",
+            "AA:BB:CC:DD:EE:FF:00:11",
+            "GG:BB:CC:DD:EE:FF",
+            "AA:BB-CC:DD:EE:FF",
+            "192.168.1.50",
+        ] {
+            let err = validate_mac(invalid);
+            assert!(err.is_some(), "expected invalid MAC: {invalid}");
+            assert!(
+                err.unwrap().contains("AA:BB:CC:DD:EE:FF"),
+                "expected format example for {invalid}"
             );
         }
     }
