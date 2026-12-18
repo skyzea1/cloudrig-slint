@@ -489,7 +489,7 @@ func TestDiscoverOutputParity(t *testing.T) {
 
 func TestDiscoverDescribeRegionsErrorCancelsSiblings(t *testing.T) {
 	var cancelledCount atomic.Int32
-	siblingsStarted := make(chan struct{}, 3)
+	siblingsStarted := make(chan struct{}, 4)
 
 	stubDiscoverDeps(
 		t,
@@ -497,7 +497,7 @@ func TestDiscoverDescribeRegionsErrorCancelsSiblings(t *testing.T) {
 			cmd := subcommandFromArgs(args)
 			if cmd == "describe-regions" {
 				// Wait until sibling commands are in flight so we can observe cancellation.
-				for range 3 {
+				for range 4 {
 					select {
 					case <-siblingsStarted:
 					case <-time.After(2 * time.Second):
@@ -524,8 +524,8 @@ func TestDiscoverDescribeRegionsErrorCancelsSiblings(t *testing.T) {
 	env := &config.Env{Values: map[string]string{"AWS_REGION": "us-east-1"}}
 	res := Discover(context.Background(), env)
 
-	if cancelledCount.Load() != 3 {
-		t.Fatalf("expected 3 sibling commands to be cancelled, got %d", cancelledCount.Load())
+	if cancelledCount.Load() != 4 {
+		t.Fatalf("expected 4 sibling commands to be cancelled, got %d", cancelledCount.Load())
 	}
 	if res.Provider != "aws" {
 		t.Errorf("Provider = %q, want aws", res.Provider)
