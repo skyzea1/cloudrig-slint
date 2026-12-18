@@ -22,40 +22,76 @@ const (
 )
 
 type vmStatusSnapshot struct {
-	Exists     bool
-	Status     string
-	ExternalIP string
+	Exists            bool
+	Status            string
+	ExternalIP        string
+	TailscaleHostname string
+	VMLabel           string
+	Zone              string
+	VMName            string
 }
 
 type bootWaitConfig struct {
-	Timeout          time.Duration
-	PollInterval     time.Duration
-	ProbeTimeout     time.Duration
-	ProgressInterval time.Duration
-	TailscaleHost    string
-	TailscaleAuthKey string
-	ResolveTailscale func(ctx context.Context, host string) string
-	RefreshIP        func(ctx context.Context) (string, error)
-	ProbeTCPCtx      func(ctx context.Context, host, port string, timeout time.Duration) bool
-	Now              func() time.Time
+	Timeout                 time.Duration
+	PollInterval            time.Duration
+	ProbeTimeout            time.Duration
+	TailscaleResolveTimeout time.Duration
+	ProgressInterval        time.Duration
+	TailscaleHost           string
+	TailscaleAuthKey        string
+	ResolveTailscale        func(ctx context.Context, host string) string
+	RefreshIP               func(ctx context.Context) (string, error)
+	ProbeTCPCtx             func(ctx context.Context, host, port string, timeout time.Duration) bool
+	Now                     func() time.Time
+}
+
+type streamingTarget struct {
+	IsDefault     bool
+	VMName        string
+	TailscaleHost string
+	ExternalIP    string
+}
+
+func resolveStreamingTailscaleConfig(env *config.Env, target streamingTarget) (tsHost string, tsKey string) {
+	tsKey = strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
+	if explicit := strings.TrimSpace(target.TailscaleHost); explicit != "" {
+		return explicit, tsKey
+	}
+	if target.IsDefault {
+		return strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), tsKey
+	}
+	// Secondary VM without explicit --tailscale-host: never use .env TAILSCALE_HOSTNAME.
+	// Try the target VM's own name if resolvable on Tailscale, otherwise fall back to ExternalIP.
+	return strings.TrimSpace(target.VMName), ""
 }
 
 func defaultBootWaitConfig(env *config.Env, deps cliDeps) bootWaitConfig {
+	return defaultBootWaitConfigForTarget(env, true, deps)
+}
+
+func defaultBootWaitConfigForTarget(env *config.Env, useTailscale bool, deps cliDeps) bootWaitConfig {
 	deps = deps.withDefaults()
 	timeoutSec := env.GetInt("BOOT_WAIT_TIMEOUT_SEC", int(defaultBootWaitTimeout/time.Second))
 	if timeoutSec <= 0 {
 		timeoutSec = int(defaultBootWaitTimeout / time.Second)
 	}
+	tsHost := ""
+	tsKey := ""
+	if useTailscale {
+		tsHost = strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+		tsKey = strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
+	}
 	return bootWaitConfig{
-		Timeout:          time.Duration(timeoutSec) * time.Second,
-		PollInterval:     defaultBootPollInterval,
-		ProbeTimeout:     defaultTCPProbeTimeout,
-		ProgressInterval: defaultProgressInterval,
-		TailscaleHost:    strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")),
-		TailscaleAuthKey: strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")),
-		ResolveTailscale: deps.ResolveTailscaleIP,
-		ProbeTCPCtx:      deps.ProbeTCP,
-		Now:              deps.Now,
+		Timeout:                 time.Duration(timeoutSec) * time.Second,
+		PollInterval:            defaultBootPollInterval,
+		ProbeTimeout:            defaultTCPProbeTimeout,
+		TailscaleResolveTimeout: defaultStatusTailscaleBudget,
+		ProgressInterval:        defaultProgressInterval,
+		TailscaleHost:           tsHost,
+		TailscaleAuthKey:        tsKey,
+		ResolveTailscale:        deps.ResolveTailscaleIP,
+		ProbeTCPCtx:             deps.ProbeTCP,
+		Now:                     deps.Now,
 	}
 }
 
@@ -131,6 +167,9 @@ func waitForStreamingReady(
 	if cfg.ProbeTimeout <= 0 {
 		cfg.ProbeTimeout = defaultTCPProbeTimeout
 	}
+	if cfg.TailscaleResolveTimeout <= 0 {
+		cfg.TailscaleResolveTimeout = defaultStatusTailscaleBudget
+	}
 	if cfg.ProgressInterval <= 0 {
 		cfg.ProgressInterval = defaultProgressInterval
 	}
@@ -176,7 +215,17 @@ func waitForStreamingReady(
 
 		// 1. Resolve Tailscale IP if not yet resolved and a hostname is configured.
 		if !viaTailscale && tsHost != "" {
-			if resolved := strings.TrimSpace(cfg.ResolveTailscale(ctx, tsHost)); resolved != "" {
+			resolveBudget := cfg.TailscaleResolveTimeout
+			if remaining := deadline.Sub(cfg.Now()); remaining < resolveBudget {
+				resolveBudget = remaining
+			}
+			if resolveBudget < 0 {
+				resolveBudget = 0
+			}
+			tsCtx, cancel := context.WithTimeout(ctx, resolveBudget)
+			resolved := strings.TrimSpace(cfg.ResolveTailscale(tsCtx, tsHost))
+			cancel()
+			if resolved != "" {
 				target = resolved
 				viaTailscale = true
 				networkDone = true
@@ -209,12 +258,8 @@ func waitForStreamingReady(
 			out.OK("network-wait", lastCompleted)
 		}
 
-		// 4. Probe Sunshine (TCP 47989) once we have a target, or also opportunistically
-		// probe fallbackIP if Tailscale hasn't connected yet.
+		// 4. Probe Sunshine (TCP 47989) once we have a resolved target (Tailscale or direct IP).
 		probeTarget := target
-		if probeTarget == "" {
-			probeTarget = fallbackIP
-		}
 
 		if networkDone && !sunshineStepEmitted && probeTarget != "" {
 			out.Step("sunshine-probe", fmt.Sprintf("Waiting for Sunshine (%s:47989)...", probeTarget))
@@ -285,13 +330,19 @@ func formatBootTimeoutError(
 ) error {
 	secs := int(timeout.Seconds())
 	if !viaTailscale {
-		if tsKey == "" {
+		if tsHost == "" || tsKey == "" {
 			host := target
 			if host == "" {
 				host = fallbackIP
 			}
 			if host == "" {
 				host = vmLabel
+			}
+			if tsHost == "" {
+				return fmt.Errorf(
+					"Timed out after %ds waiting for Sunshine on %s:47989 (last completed stage: %s). Check bootstrap logs or stop %s to avoid idle GPU charges.",
+					secs, host, lastCompleted, vmLabel,
+				)
 			}
 			return fmt.Errorf(
 				"Timed out after %ds waiting for Sunshine on %s:47989 (last completed stage: %s). TAILSCALE_AUTH_KEY is not set — add a Tailscale Auth Key in Config, check bootstrap logs, or stop %s to avoid idle GPU charges.",
@@ -320,20 +371,20 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string, deps cliDeps) (tailscaleIP string, sunshineReady bool) {
+func populateStreamingReadiness(ctx context.Context, env *config.Env, target streamingTarget, deps cliDeps) (tailscaleIP string, sunshineReady bool) {
 	deps = deps.withDefaults()
-	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+	tsHost, _ := resolveStreamingTailscaleConfig(env, target)
 	if tsHost != "" {
 		tsCtx, cancel := context.WithTimeout(ctx, defaultStatusTailscaleBudget)
 		tailscaleIP = strings.TrimSpace(deps.ResolveTailscaleIP(tsCtx, tsHost))
 		cancel()
 	}
-	target := tailscaleIP
-	if target == "" {
-		target = strings.TrimSpace(externalIP)
+	probeHost := tailscaleIP
+	if probeHost == "" {
+		probeHost = strings.TrimSpace(target.ExternalIP)
 	}
-	if target != "" {
-		sunshineReady = deps.ProbeTCP(ctx, target, "47989", defaultStatusTCPProbeBudget)
+	if probeHost != "" {
+		sunshineReady = deps.ProbeTCP(ctx, probeHost, "47989", defaultStatusTCPProbeBudget)
 	}
 	return tailscaleIP, sunshineReady
 }

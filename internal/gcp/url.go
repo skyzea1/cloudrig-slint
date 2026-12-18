@@ -43,10 +43,12 @@ var knownComputeLiterals = map[string]bool{
 	"start":                  true,
 	"stop":                   true,
 	"serialPort":             true,
+	"attachDisk":             true,
 	"resize":                 true,
 	"createSnapshot":         true,
 	"addResourcePolicies":    true,
 	"removeResourcePolicies": true,
+	"setMetadata":            true,
 }
 
 func validateProjectID(project string) error {
@@ -148,6 +150,8 @@ func computeURLWithBase(baseURL string, query url.Values, segments ...string) (s
 				}
 			case "snapshots":
 				expectKind = "snapshot"
+			case "images":
+				expectKind = "image"
 			case "resourcePolicies":
 				expectKind = "resource policy"
 			case "acceleratorTypes":

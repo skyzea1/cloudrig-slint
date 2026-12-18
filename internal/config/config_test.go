@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -162,14 +163,14 @@ func TestValidateGameResAndFPS(t *testing.T) {
 		}
 	}
 
-	validFPS := []string{"24", "30", "60", "90", "120", "144", "165", "240"}
+	validFPS := []string{"auto", "AUTO", "24", "30", "60", "90", "120", "144", "165", "240"}
 	for _, f := range validFPS {
 		if msg := Validate("GAME_FPS", f); msg != "" {
 			t.Errorf("expected GAME_FPS=%q valid, got %q", f, msg)
 		}
 	}
 
-	invalidFPS := []string{"", "0", "23", "241", "1000", "-60", "60.5", "60; id"}
+	invalidFPS := []string{"", "0", "23", "241", "1000", "-60", "+60", "060", "60.5", "60; id", "auto; id"}
 	for _, f := range invalidFPS {
 		if msg := Validate("GAME_FPS", f); msg == "" {
 			t.Errorf("expected GAME_FPS=%q rejected, got empty message", f)
@@ -185,6 +186,9 @@ func TestValidateGameResAndFPS(t *testing.T) {
 	if got := SanitizeResolution("1920x1080; rm -rf /", "1920x1080"); got != "1920x1080" {
 		t.Errorf("SanitizeResolution(injection) = %q, want 1920x1080", got)
 	}
+	if got := SanitizeFPS("auto", 60); got != 60 {
+		t.Errorf("SanitizeFPS(auto) = %d, want 60", got)
+	}
 	if got := SanitizeFPS("120", 60); got != 120 {
 		t.Errorf("SanitizeFPS(120) = %d, want 120", got)
 	}
@@ -193,8 +197,62 @@ func TestValidateGameResAndFPS(t *testing.T) {
 	}
 }
 
+func TestValidateAndSanitizeBitrateKbps(t *testing.T) {
+	validBitrates := []string{"500", "5000", "20000", "100000", "150000"}
+	for _, b := range validBitrates {
+		if msg := Validate("GAME_BITRATE_KBPS", b); msg != "" {
+			t.Errorf("expected GAME_BITRATE_KBPS=%q valid, got %q", b, msg)
+		}
+	}
+
+	invalidBitrates := []string{
+		"",
+		"0",
+		"-500",
+		"499",
+		"150001",
+		"500000",
+		"20000.5",
+		"abc",
+		"20000; id",
+		"20000\nEVIL=1",
+	}
+	for _, b := range invalidBitrates {
+		if msg := Validate("GAME_BITRATE_KBPS", b); msg == "" {
+			t.Errorf("expected GAME_BITRATE_KBPS=%q rejected, got empty message", b)
+		}
+	}
+
+	sanitizeCases := []struct {
+		raw      string
+		fallback int
+		want     int
+	}{
+		{raw: "500", fallback: DefaultGameBitrateKbps, want: 500},
+		{raw: "20000", fallback: 10000, want: 20000},
+		{raw: " 150000 ", fallback: DefaultGameBitrateKbps, want: 150000},
+		{raw: "499", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "150001", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "0", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "-1000", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "0500", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "   ", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "abc", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "20000; id", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "99999999999999999999999", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+	}
+	for _, tc := range sanitizeCases {
+		if got := SanitizeBitrateKbps(tc.raw, tc.fallback); got != tc.want {
+			t.Errorf("SanitizeBitrateKbps(%q, %d) = %d, want %d", tc.raw, tc.fallback, got, tc.want)
+		}
+	}
+}
+
 func TestValidateCronAndTimezone(t *testing.T) {
 	validCrons := []string{
+		"",
+		"   ",
 		"0 4 * * *",
 		"30 23 * * 0-5",
 		"*/15 2-4 1,15 * 7",
@@ -210,9 +268,14 @@ func TestValidateCronAndTimezone(t *testing.T) {
 		}
 	}
 
+	// ValidateCron remains strict on empty/whitespace-only expressions.
+	for _, empty := range []string{"", "   "} {
+		if msg := ValidateCron(empty); msg == "" {
+			t.Errorf("expected ValidateCron(%q) rejected", empty)
+		}
+	}
+
 	invalidCrons := []string{
-		"",
-		"   ",
 		"0 4 * *",
 		"0 4 * * * *",
 		"60 4 * * *",
@@ -238,6 +301,8 @@ func TestValidateCronAndTimezone(t *testing.T) {
 	}
 
 	validTZs := []string{
+		"",
+		"   ",
 		"UTC",
 		"Asia/Kuala_Lumpur",
 		"America/New_York",
@@ -253,9 +318,14 @@ func TestValidateCronAndTimezone(t *testing.T) {
 		}
 	}
 
+	// ValidateTimezone remains strict on empty/whitespace-only strings.
+	for _, empty := range []string{"", "   "} {
+		if msg := ValidateTimezone(empty); msg == "" {
+			t.Errorf("expected ValidateTimezone(%q) rejected", empty)
+		}
+	}
+
 	invalidTZs := []string{
-		"",
-		"   ",
 		"Local",
 		"local",
 		"Mars/Olympus_Mons",
@@ -663,6 +733,89 @@ func TestLoadAndSavePathsWithSpacesAndNonASCII(t *testing.T) {
 	}
 }
 
+func TestDeriveTailscaleHostname(t *testing.T) {
+	reRFC1123Lower := regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+	t.Run("single VM default matches prefix without stuttering", func(t *testing.T) {
+		got := DeriveTailscaleHostname("cloudrig-box", "cloudrig-box")
+		if got != "cloudrig-box" {
+			t.Fatalf("got %q, want %q", got, "cloudrig-box")
+		}
+	})
+
+	t.Run("distinct VMs produce distinct hostnames", func(t *testing.T) {
+		h1 := DeriveTailscaleHostname("cloudrig-box", "rig-a")
+		h2 := DeriveTailscaleHostname("cloudrig-box", "rig-b")
+		if h1 != "cloudrig-box-rig-a" || h2 != "cloudrig-box-rig-b" {
+			t.Fatalf("got (%q, %q), want (cloudrig-box-rig-a, cloudrig-box-rig-b)", h1, h2)
+		}
+		if h1 == h2 {
+			t.Fatalf("expected distinct hostnames for distinct VMs")
+		}
+	})
+
+	t.Run("sanitizes uppercase underscores spaces punctuation and empty prefix", func(t *testing.T) {
+		cases := []struct {
+			prefix string
+			vm     string
+			want   string
+		}{
+			{"CloudRig_Box", "My Gaming VM #2!", "cloudrig-box-my-gaming-vm-2"},
+			{"", "gpu-l4", "cloudrig-box-gpu-l4"},
+			{"---", "gpu-t4", "cloudrig-box-gpu-t4"},
+			{"rig.local", "win_11", "rig-local-win-11"},
+			{"cloudrig-box", "", "cloudrig-box"},
+		}
+		for _, tc := range cases {
+			got := DeriveTailscaleHostname(tc.prefix, tc.vm)
+			if got != tc.want {
+				t.Errorf("DeriveTailscaleHostname(%q, %q) = %q, want %q", tc.prefix, tc.vm, got, tc.want)
+			}
+			if !reRFC1123Lower.MatchString(got) {
+				t.Errorf("derived hostname %q violates RFC 1123 lowercase label rules", got)
+			}
+		}
+	})
+
+	t.Run("truncates over 63 chars with deterministic hash suffix", func(t *testing.T) {
+		longPrefix := "cloudrig-super-long-prefix-name-for-tailnet"
+		vm1 := "gaming-vm-with-a-very-long-instance-name-alpha"
+		vm2 := "gaming-vm-with-a-very-long-instance-name-beta"
+
+		h1a := DeriveTailscaleHostname(longPrefix, vm1)
+		h1b := DeriveTailscaleHostname(longPrefix, vm1)
+		h2 := DeriveTailscaleHostname(longPrefix, vm2)
+
+		if h1a != h1b {
+			t.Fatalf("expected deterministic output, got %q vs %q", h1a, h1b)
+		}
+		if h1a == h2 {
+			t.Fatalf("expected distinct truncated hostnames for distinct long VM names, both got %q", h1a)
+		}
+		for _, h := range []string{h1a, h2} {
+			if len(h) > 63 || len(h) == 0 {
+				t.Errorf("hostname %q length %d out of range [1,63]", h, len(h))
+			}
+			if !reRFC1123Lower.MatchString(h) {
+				t.Errorf("truncated hostname %q violates RFC 1123 lowercase label rules", h)
+			}
+		}
+	})
+
+	t.Run("non-alphanumeric VM names still produce valid distinct hostnames", func(t *testing.T) {
+		h1 := DeriveTailscaleHostname("cloudrig-box", "!!!")
+		h2 := DeriveTailscaleHostname("cloudrig-box", "???")
+		if h1 == h2 {
+			t.Fatalf("expected distinct hashed hostnames, both got %q", h1)
+		}
+		for _, h := range []string{h1, h2} {
+			if !reRFC1123Lower.MatchString(h) {
+				t.Errorf("hashed hostname %q violates RFC 1123 lowercase label rules", h)
+			}
+		}
+	})
+}
+
 func TestResolveEnvPathPrecedenceAndPortableMode(t *testing.T) {
 	base := t.TempDir()
 	cfgDir := filepath.Join(base, "AppData Roaming", "José Müller テスト")
@@ -830,6 +983,39 @@ func TestValidateSafetySettings(t *testing.T) {
 	}
 }
 
+func TestValidateOwnMAC(t *testing.T) {
+	valid := []string{
+		"",
+		"AA:BB:CC:DD:EE:FF",
+		"aa:bb:cc:dd:ee:ff",
+		"00-11-22-33-44-55",
+		"aabb.ccdd.eeff",
+	}
+	for _, mac := range valid {
+		if msg := Validate("OWN_MAC", mac); msg != "" {
+			t.Errorf("Validate(OWN_MAC, %q) = %q, want empty", mac, msg)
+		}
+	}
+
+	invalid := []string{
+		"not-a-mac",
+		"AA:BB:CC:DD:EE",
+		"AA:BB:CC:DD:EE:FF:00",
+		"AA:BB:CC:DD:EE:FF:00:11",
+		"GG:BB:CC:DD:EE:FF",
+		"AA:BB:CC:DD:EE:ZZ",
+		"192.168.1.50",
+	}
+	for _, mac := range invalid {
+		msg := Validate("OWN_MAC", mac)
+		if msg == "" {
+			t.Errorf("Validate(OWN_MAC, %q) = empty, want format error", mac)
+		} else if !strings.Contains(msg, "AA:BB:CC:DD:EE:FF") {
+			t.Errorf("Validate(OWN_MAC, %q) = %q, want format example AA:BB:CC:DD:EE:FF", mac, msg)
+		}
+	}
+}
+
 func TestSaveCreatesMissingNestedParentDirectories(t *testing.T) {
 	nestedPath := filepath.Join(t.TempDir(), "nested", "cloudrig", "config", ".env")
 	env := Load(nestedPath)
@@ -903,5 +1089,59 @@ func TestEnvQuoteRoundTripAndLegacyQuotedLoad(t *testing.T) {
 		if got := legacy.Get(k); got != want {
 			t.Errorf("legacy Load %s = %q, want %q", k, got, want)
 		}
+	}
+}
+
+func TestScopedValidationKeysAndGroups(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), ".env")
+	content := strings.Join([]string{
+		"CLOUD_PROVIDER=gcp",
+		"GCP_PROJECT=demo-proj",
+		"GCP_INSTANCE_NAME=cloudrig-box",
+		"AWS_REGION=NOT_A_REGION",
+		"OWN_HOST=--bad-host",
+		"SUNSHINE_PASS=top-secret-val\x07",
+		"GCP_DAILY_STOP_CRON=",
+		"GCP_TIMEZONE=",
+	}, "\n") + "\n"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	env := Load(tmp)
+
+	// Full Validate() still catches all errors across all providers.
+	if err := env.Validate(); err == nil {
+		t.Fatalf("expected full env.Validate() to fail")
+	}
+
+	// Scoped ValidateKeys on GCP target keys succeeds despite AWS/Own PC/Streaming errors.
+	if err := env.ValidateKeys("GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME", "GCP_CREDENTIALS_FILE"); err != nil {
+		t.Fatalf("expected GCP target ValidateKeys to pass, got: %v", err)
+	}
+
+	// ValidateGroups("GCP") succeeds while ValidateGroups("AWS") and ValidateGroups("Own PC") fail.
+	if err := env.ValidateGroups("GCP"); err != nil {
+		t.Fatalf("expected ValidateGroups(GCP) to pass, got: %v", err)
+	}
+	if err := env.ValidateGroups("AWS"); err == nil || !strings.Contains(err.Error(), "AWS_REGION") {
+		t.Fatalf("expected ValidateGroups(AWS) to fail on AWS_REGION, got: %v", err)
+	}
+	if err := env.ValidateGroups("Own PC"); err == nil || !strings.Contains(err.Error(), "OWN_HOST") {
+		t.Fatalf("expected ValidateGroups(Own PC) to fail on OWN_HOST, got: %v", err)
+	}
+
+	// Scoped validation on Streaming fails on SUNSHINE_PASS without leaking secret value.
+	err := env.ValidateGroups("Streaming")
+	if err == nil || !strings.Contains(err.Error(), "SUNSHINE_PASS") {
+		t.Fatalf("expected ValidateGroups(Streaming) to fail on SUNSHINE_PASS, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "top-secret-val") {
+		t.Fatalf("scoped validation leaked secret value: %v", err)
+	}
+
+	// Empty GCP_DAILY_STOP_CRON and GCP_TIMEZONE pass Guards validation.
+	if err := env.ValidateKeys("GCP_DAILY_STOP_CRON", "GCP_TIMEZONE"); err != nil {
+		t.Fatalf("expected empty cron/timezone to pass ValidateKeys, got: %v", err)
 	}
 }
