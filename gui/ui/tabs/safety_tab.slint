@@ -324,14 +324,14 @@ export component SafetyTab inherits VerticalLayout {
                     alignment: start;
 
                     if AppState.provider-index == 0 : LabeledLineEdit {
+                        stacked: true;
                         label: "Custom IANA Timezone:";
                         accessible-name-override: "Custom IANA Timezone";
                         hint: "IANA timezone identifier such as Europe/Paris or Asia/Kuala_Lumpur.";
-                        show-hint: false;
+                        show-hint: true;
                         label-font-size: Theme.font-xs;
-                        label-font-weight: 400;
-                        row-spacing: Theme.space-sm;
-                        input-width: 220px;
+                        label-font-weight: 600;
+                        input-width: 240px;
                         input-height: 32px;
                         placeholder-text: "e.g. Europe/Paris";
                         text <=> AppState.gcp-timezone;
@@ -341,14 +341,14 @@ export component SafetyTab inherits VerticalLayout {
                         }
                     }
                     if AppState.provider-index == 1 : LabeledLineEdit {
+                        stacked: true;
                         label: "Custom IANA Timezone:";
                         accessible-name-override: "Custom IANA Timezone";
                         hint: "IANA timezone identifier such as Europe/Paris or Asia/Kuala_Lumpur.";
-                        show-hint: false;
+                        show-hint: true;
                         label-font-size: Theme.font-xs;
-                        label-font-weight: 400;
-                        row-spacing: Theme.space-sm;
-                        input-width: 220px;
+                        label-font-weight: 600;
+                        input-width: 240px;
                         input-height: 32px;
                         placeholder-text: "e.g. Europe/Paris";
                         text <=> AppState.aws-timezone;

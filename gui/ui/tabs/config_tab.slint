@@ -487,13 +487,25 @@ export component ConfigTab inherits VerticalLayout {
                     ];
                     current-index <=> AppState.game-res-index;
                     selected => { AppState.streaming-dirty = true; AppLogic.select-game-res(self.current-index); }
+                }
+                if AppState.game-res-index == 7 : HorizontalLayout {
+                    padding-left: 16px;
+                    spacing: Theme.space-md;
+                    alignment: start;
 
-                    if AppState.game-res-index == 7 : LabeledLineEdit {
+                    Rectangle {
+                        width: 2px;
+                        background: Theme.border-subtle;
+                        border-radius: 1px;
+                    }
+
+                    LabeledLineEdit {
                         label: "Custom Resolution";
-                        hide-visual-label: true;
-                        hint: "Custom stream resolution in WIDTHxHEIGHT format, e.g. 1920x1200.";
-                        show-hint: false;
-                        input-width: 150px;
+                        hint: "WIDTHxHEIGHT, e.g. 1920x1200";
+                        show-hint: true;
+                        label-width: 190px;
+                        label-color: Theme.text-primary;
+                        input-width: 180px;
                         placeholder-text: "e.g. 1920x1200";
                         text <=> AppState.game-res;
                         edited => { AppState.streaming-dirty = true; AppLogic.update-display-preview(); }
@@ -515,13 +527,25 @@ export component ConfigTab inherits VerticalLayout {
                     ];
                     current-index <=> AppState.game-fps-index;
                     selected => { AppState.streaming-dirty = true; AppLogic.select-game-fps(self.current-index); }
+                }
+                if AppState.game-fps-index == 6 : HorizontalLayout {
+                    padding-left: 16px;
+                    spacing: Theme.space-md;
+                    alignment: start;
 
-                    if AppState.game-fps-index == 6 : LabeledLineEdit {
+                    Rectangle {
+                        width: 2px;
+                        background: Theme.border-subtle;
+                        border-radius: 1px;
+                    }
+
+                    LabeledLineEdit {
                         label: "Custom Frame Rate (FPS)";
-                        hide-visual-label: true;
-                        hint: "Custom target stream frame rate in frames per second, e.g. 75.";
-                        show-hint: false;
-                        input-width: 110px;
+                        hint: "Frames per second, e.g. 75";
+                        show-hint: true;
+                        label-width: 190px;
+                        label-color: Theme.text-primary;
+                        input-width: 140px;
                         placeholder-text: "e.g. 75";
                         text <=> AppState.game-fps;
                         edited => { AppState.streaming-dirty = true; AppLogic.update-display-preview(); }
@@ -603,22 +627,35 @@ export component ConfigTab inherits VerticalLayout {
                     ];
                     current-index <=> AppState.game-bitrate-index;
                     selected => { AppState.streaming-dirty = true; AppLogic.select-game-bitrate(self.current-index); }
+                }
+                if AppState.game-bitrate-index == 9 : HorizontalLayout {
+                    padding-left: 16px;
+                    spacing: Theme.space-md;
+                    alignment: start;
 
-                    if AppState.game-bitrate-index == 9 : LabeledLineEdit {
+                    Rectangle {
+                        width: 2px;
+                        background: Theme.border-subtle;
+                        border-radius: 1px;
+                    }
+
+                    LabeledLineEdit {
                         label: "Custom Bitrate (kbps)";
-                        hide-visual-label: true;
-                        hint: "Custom video stream bitrate in kbps, e.g. 25000.";
-                        show-hint: false;
-                        input-width: 120px;
+                        hint: "Kilobits per second, e.g. 25000";
+                        show-hint: true;
+                        label-width: 190px;
+                        label-color: Theme.text-primary;
+                        input-width: 140px;
                         placeholder-text: "kbps (e.g. 25000)";
                         text <=> AppState.game-bitrate-kbps;
                         edited => { AppState.streaming-dirty = true; }
-                    }
-                    if AppState.game-bitrate-index == 9 : Text {
-                        text: AppState.game-bitrate-mbps-label;
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        vertical-alignment: center;
+
+                        Text {
+                            text: AppState.game-bitrate-mbps-label;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            vertical-alignment: center;
+                        }
                     }
                 }
                 LabeledComboBox {
@@ -702,18 +739,13 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            Text {
-                text: "Optional fine-grained GitHub PAT with Contents: Read access on skyzea1/cloudrig-slint for private release downloads.";
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-
             LabeledLineEdit {
+                stacked: true;
                 label: "GitHub Token";
-                hide-visual-label: true;
                 hint: "Optional fine-grained GitHub PAT with Contents: Read access on skyzea1/cloudrig-slint for private release downloads.";
-                show-hint: false;
+                show-hint: true;
+                label-color: Theme.text-primary;
+                label-font-size: Theme.font-sm;
                 placeholder-text: "github_pat_... or ghp_...";
                 input-type: AppState.show-github-token ? InputType.text : InputType.password;
                 text <=> AppState.github-token;

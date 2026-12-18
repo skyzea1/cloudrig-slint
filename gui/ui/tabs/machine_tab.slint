@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, MetricTile, LiveStatusText, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, MetricTile, LiveStatusText, LabeledComboBox, LabeledLineEdit, RequiredFieldsLegend } from "../components.slint";
 
 export component MachineTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -254,11 +254,12 @@ export component MachineTab inherits VerticalLayout {
             spacing: 6px;
 
             LabeledLineEdit {
+                stacked: true;
                 label: "Custom Image URL:";
                 accessible-name-override: "Custom Image URL";
                 hint: "Optional — leave empty to install official Windows 11 Pro automatically.";
-                show-hint: false;
-                label-width: 146px;
+                show-hint: true;
+                label-font-size: Theme.font-sm;
                 placeholder-text: "Optional — leave empty to install official Windows 11 Pro automatically";
                 text <=> AppState.win-dd-image-url;
                 edited => { AppState.windows-dirty = true; }
@@ -552,6 +553,7 @@ export component MachineTab inherits VerticalLayout {
                     font-size: Theme.font-xs;
                     wrap: word-wrap;
                 }
+                RequiredFieldsLegend {}
             }
 
             HorizontalLayout {
