@@ -331,6 +331,11 @@
               "description": "Also delete persistent disks/volumes, snapshots, and daily stop schedules"
             },
             {
+              "name": "--include-snapshots",
+              "value_type": "bool",
+              "description": "Also delete global disk snapshots during destroy"
+            },
+            {
               "name": "--name",
               "value_type": "string",
               "description": "Target GCP VM or disk name override"
@@ -383,9 +388,35 @@
             "gcp",
             "disk"
           ],
-          "summary": "Resize or restore GCP persistent disks",
+          "summary": "Attach, resize, restore, or delete GCP persistent disks",
           "json": true,
           "subcommands": [
+            {
+              "path": [
+                "gcp",
+                "disk",
+                "attach"
+              ],
+              "summary": "Attach the persistent games disk to a GCP VM",
+              "json": true,
+              "flags": [
+                {
+                  "name": "--name",
+                  "value_type": "string",
+                  "description": "Target GCP VM or disk name override"
+                },
+                {
+                  "name": "--zone",
+                  "value_type": "string",
+                  "description": "Target GCP zone override"
+                },
+                {
+                  "name": "--size",
+                  "value_type": "int",
+                  "description": "Optional disk size in GB when creating a new disk"
+                }
+              ]
+            },
             {
               "path": [
                 "gcp",
@@ -409,6 +440,11 @@
                   "name": "--name",
                   "value_type": "string",
                   "description": "Target GCP VM or disk name override"
+                },
+                {
+                  "name": "--zone",
+                  "value_type": "string",
+                  "description": "Target GCP zone override"
                 }
               ],
               "args": [
@@ -432,6 +468,16 @@
                   "name": "--size",
                   "value_type": "int",
                   "description": "Optional restored disk size in GB"
+                },
+                {
+                  "name": "--name",
+                  "value_type": "string",
+                  "description": "Target GCP VM or disk name override"
+                },
+                {
+                  "name": "--zone",
+                  "value_type": "string",
+                  "description": "Target GCP zone override"
                 }
               ],
               "args": [
@@ -439,6 +485,29 @@
                   "name": "snapshot-name",
                   "required": true,
                   "description": "Snapshot name to restore from"
+                }
+              ]
+            },
+            {
+              "path": [
+                "gcp",
+                "disk",
+                "delete"
+              ],
+              "summary": "Delete an unattached GCP persistent disk",
+              "json": true,
+              "flags": [
+                {
+                  "name": "--zone",
+                  "value_type": "string",
+                  "description": "Target GCP zone override"
+                }
+              ],
+              "args": [
+                {
+                  "name": "disk-name",
+                  "required": true,
+                  "description": "Persistent disk name to delete"
                 }
               ]
             }
@@ -469,7 +538,24 @@
                 "create"
               ],
               "summary": "Create a snapshot of the persistent games disk",
-              "json": true
+              "json": true,
+              "flags": [
+                {
+                  "name": "--name",
+                  "value_type": "string",
+                  "description": "Target GCP VM or disk name override"
+                },
+                {
+                  "name": "--zone",
+                  "value_type": "string",
+                  "description": "Target GCP zone override"
+                },
+                {
+                  "name": "--disk",
+                  "value_type": "string",
+                  "description": "Target persistent disk name override"
+                }
+              ]
             },
             {
               "path": [
@@ -494,8 +580,25 @@
             "gcp",
             "watchdog"
           ],
-          "summary": "Attach GCP cloud-side daily stop schedule to the VM",
-          "json": true
+          "summary": "Attach GCP cloud-side daily stop schedule or sync Layer 2 watchdog limits",
+          "json": true,
+          "flags": [
+            {
+              "name": "--name",
+              "value_type": "string",
+              "description": "Target GCP VM or disk name override"
+            },
+            {
+              "name": "--zone",
+              "value_type": "string",
+              "description": "Target GCP zone override"
+            },
+            {
+              "name": "--sync-limits",
+              "value_type": "bool",
+              "description": "Sync Layer 2 watchdog idle and max-session limits to cloud instance metadata"
+            }
+          ]
         }
       ]
     },
@@ -503,7 +606,7 @@
       "path": [
         "aws"
       ],
-      "summary": "AWS EC2 Spot GPU box: discover, init, start, stop, status, destroy, quota, spend",
+      "summary": "AWS EC2 Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, quota, spend",
       "json": true,
       "subcommands": [
         {
@@ -532,6 +635,14 @@
           "summary": "Fetch AWS month-to-date unblended spend from Cost Explorer",
           "json": true,
           "output_type": "aws.SpendReport"
+        },
+        {
+          "path": [
+            "aws",
+            "test"
+          ],
+          "summary": "Test AWS authentication and configured region",
+          "json": true
         },
         {
           "path": [
@@ -642,10 +753,149 @@
         {
           "path": [
             "aws",
+            "disk"
+          ],
+          "aliases": [
+            "volume"
+          ],
+          "summary": "Resize or delete AWS EBS volumes",
+          "json": true,
+          "subcommands": [
+            {
+              "path": [
+                "aws",
+                "disk",
+                "resize"
+              ],
+              "summary": "Grow an AWS EBS volume to a new size in GB",
+              "json": true,
+              "args": [
+                {
+                  "name": "volume-id",
+                  "required": true,
+                  "description": "EBS volume ID to resize"
+                },
+                {
+                  "name": "size-gb",
+                  "required": true,
+                  "description": "New volume size in GB"
+                }
+              ]
+            },
+            {
+              "path": [
+                "aws",
+                "disk",
+                "delete"
+              ],
+              "summary": "Delete an unattached AWS EBS volume",
+              "json": true,
+              "args": [
+                {
+                  "name": "volume-id",
+                  "required": true,
+                  "description": "EBS volume ID to delete"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "path": [
+            "aws",
+            "snapshot"
+          ],
+          "summary": "List, create, or delete AWS EBS snapshots",
+          "json": true,
+          "subcommands": [
+            {
+              "path": [
+                "aws",
+                "snapshot",
+                "list"
+              ],
+              "summary": "List AWS EBS snapshots",
+              "json": true,
+              "output_type": "[]aws.SnapshotInfo"
+            },
+            {
+              "path": [
+                "aws",
+                "snapshot",
+                "create"
+              ],
+              "summary": "Create an EBS snapshot of a volume",
+              "json": true,
+              "flags": [
+                {
+                  "name": "--description",
+                  "value_type": "string",
+                  "description": "Optional snapshot description"
+                }
+              ],
+              "args": [
+                {
+                  "name": "volume-id",
+                  "required": true,
+                  "description": "EBS volume ID to snapshot"
+                }
+              ]
+            },
+            {
+              "path": [
+                "aws",
+                "snapshot",
+                "delete"
+              ],
+              "summary": "Delete an AWS EBS snapshot",
+              "json": true,
+              "args": [
+                {
+                  "name": "snapshot-id",
+                  "required": true,
+                  "description": "EBS snapshot ID to delete"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "path": [
+            "aws",
             "watchdog"
           ],
-          "summary": "Arm AWS EventBridge Scheduler daily stop schedule",
-          "json": true
+          "summary": "Arm AWS EventBridge Scheduler daily stop schedule or sync Layer 2 watchdog limits",
+          "json": true,
+          "flags": [
+            {
+              "name": "--instance-id",
+              "value_type": "string",
+              "description": "Target AWS EC2 instance ID override"
+            },
+            {
+              "name": "--sync-limits",
+              "value_type": "bool",
+              "description": "Sync Layer 2 watchdog idle and max-session limits to cloud instance metadata"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": [
+        "preflight"
+      ],
+      "summary": "verify cloud credentials, TAILSCALE_AUTH_KEY, local Tailscale login, and Moonlight readiness (--provider gcp|aws [--json])",
+      "json": true,
+      "output_type": "preflight.Report",
+      "flags": [
+        {
+          "name": "--provider",
+          "aliases": [
+            "-p"
+          ],
+          "value_type": "string",
+          "description": "Cloud provider override (gcp or aws)"
         }
       ]
     },
@@ -682,7 +932,7 @@
       "path": [
         "own"
       ],
-      "summary": "stream to your own home PC / server via Tailscale or LAN (zero cloud cost): status, open",
+      "summary": "stream to your own home PC / server via Tailscale or LAN (zero cloud cost): status, wake, open, pair",
       "json": true,
       "subcommands": [
         {
@@ -690,9 +940,17 @@
             "own",
             "status"
           ],
-          "summary": "Show Own PC host resolution and zero-cost billing note",
+          "summary": "Show Own PC host resolution, reachability, and zero-cost billing note",
           "json": true,
           "output_type": "own.Status"
+        },
+        {
+          "path": [
+            "own",
+            "wake"
+          ],
+          "summary": "Send a Wake-on-LAN magic packet to your Own PC and wait for readiness",
+          "json": true
         },
         {
           "path": [
@@ -704,6 +962,21 @@
           ],
           "summary": "Launch Moonlight against your Own PC over Tailscale or LAN",
           "json": true
+        },
+        {
+          "path": [
+            "own",
+            "pair"
+          ],
+          "summary": "Submit a 4-digit Moonlight pairing PIN to Sunshine on your Own PC",
+          "json": true,
+          "args": [
+            {
+              "name": "pin",
+              "required": true,
+              "description": "4-digit Moonlight pairing PIN"
+            }
+          ]
         }
       ]
     },
@@ -797,6 +1070,11 @@
           "description": "Also delete persistent disks/volumes, snapshots, and daily stop schedules"
         },
         {
+          "name": "--include-snapshots",
+          "value_type": "bool",
+          "description": "Also delete global disk snapshots during destroy"
+        },
+        {
           "name": "--name",
           "value_type": "string",
           "description": "Target GCP VM or disk name override"
@@ -817,27 +1095,17 @@
       "path": [
         "pair"
       ],
-      "summary": "submit a 4-digit Moonlight pairing PIN directly to Sunshine over Tailscale",
+      "summary": "submit a 4-digit Moonlight pairing PIN or check Sunshine pairing status ([--provider gcp|aws] \u003cPIN\u003e | status)",
       "json": true,
-      "args": [
-        {
-          "name": "pin",
-          "required": true,
-          "description": "4-digit Moonlight pairing PIN"
-        }
-      ]
-    },
-    {
-      "path": [
-        "logs"
-      ],
-      "aliases": [
-        "bootstrap-log"
-      ],
-      "summary": "fetch live bootstrap status and recent /var/log/cloudrig-bootstrap.log over SSH",
-      "json": true,
-      "output_type": "stream.BootstrapStatus",
       "flags": [
+        {
+          "name": "--provider",
+          "aliases": [
+            "-p"
+          ],
+          "value_type": "string",
+          "description": "Cloud provider override (gcp or aws)"
+        },
         {
           "name": "--name",
           "value_type": "string",
@@ -852,6 +1120,106 @@
           "name": "--instance-id",
           "value_type": "string",
           "description": "Target AWS EC2 instance ID override"
+        },
+        {
+          "name": "--tailscale-host",
+          "value_type": "string",
+          "description": "Target Tailscale hostname override"
+        }
+      ],
+      "args": [
+        {
+          "name": "pin",
+          "description": "4-digit Moonlight pairing PIN"
+        }
+      ],
+      "subcommands": [
+        {
+          "path": [
+            "pair",
+            "status"
+          ],
+          "summary": "Check whether Moonlight is already paired with Sunshine on the target host",
+          "json": true,
+          "output_type": "stream.PairingStatus",
+          "flags": [
+            {
+              "name": "--provider",
+              "aliases": [
+                "-p"
+              ],
+              "value_type": "string",
+              "description": "Cloud provider override (gcp or aws)"
+            },
+            {
+              "name": "--name",
+              "value_type": "string",
+              "description": "Target GCP VM or disk name override"
+            },
+            {
+              "name": "--zone",
+              "value_type": "string",
+              "description": "Target GCP zone override"
+            },
+            {
+              "name": "--instance-id",
+              "value_type": "string",
+              "description": "Target AWS EC2 instance ID override"
+            },
+            {
+              "name": "--tailscale-host",
+              "value_type": "string",
+              "description": "Target Tailscale hostname override"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": [
+        "moonlight"
+      ],
+      "summary": "open the Moonlight desktop app without starting a stream",
+      "json": true
+    },
+    {
+      "path": [
+        "logs"
+      ],
+      "aliases": [
+        "bootstrap-log"
+      ],
+      "summary": "fetch live bootstrap status and recent /var/log/cloudrig-bootstrap.log over SSH ([--provider gcp|aws] [--json])",
+      "json": true,
+      "output_type": "stream.BootstrapStatus",
+      "flags": [
+        {
+          "name": "--provider",
+          "aliases": [
+            "-p"
+          ],
+          "value_type": "string",
+          "description": "Cloud provider override (gcp or aws)"
+        },
+        {
+          "name": "--name",
+          "value_type": "string",
+          "description": "Target GCP VM or disk name override"
+        },
+        {
+          "name": "--zone",
+          "value_type": "string",
+          "description": "Target GCP zone override"
+        },
+        {
+          "name": "--instance-id",
+          "value_type": "string",
+          "description": "Target AWS EC2 instance ID override"
+        },
+        {
+          "name": "--tailscale-host",
+          "value_type": "string",
+          "description": "Target Tailscale hostname override"
         }
       ]
     },
@@ -860,7 +1228,37 @@
         "ssh"
       ],
       "summary": "open an interactive SSH session to the cloud box over Tailscale",
-      "json": false
+      "json": false,
+      "flags": [
+        {
+          "name": "--provider",
+          "aliases": [
+            "-p"
+          ],
+          "value_type": "string",
+          "description": "Cloud provider override (gcp or aws)"
+        },
+        {
+          "name": "--name",
+          "value_type": "string",
+          "description": "Target GCP VM or disk name override"
+        },
+        {
+          "name": "--zone",
+          "value_type": "string",
+          "description": "Target GCP zone override"
+        },
+        {
+          "name": "--instance-id",
+          "value_type": "string",
+          "description": "Target AWS EC2 instance ID override"
+        },
+        {
+          "name": "--tailscale-host",
+          "value_type": "string",
+          "description": "Target Tailscale hostname override"
+        }
+      ]
     },
     {
       "path": [

@@ -32,7 +32,7 @@ fn golden_contract_manifest_covers_all_gui_commands_and_flags() {
         serde_json::from_str(raw).expect("testdata/contract/contract.json must deserialize");
 
     assert_eq!(contract.events_version, EXPECTED_EVENTS_VERSION);
-    assert_eq!(contract.commands.len(), 14);
+    assert_eq!(contract.commands.len(), 16);
     assert!(
         has_flag(&contract.global_flags, "--json"),
         "global_flags must include --json"
@@ -62,11 +62,13 @@ fn golden_contract_manifest_covers_all_gui_commands_and_flags() {
         (&["aws", "spend"], &[], true),
         (
             &["bootstrap-log"],
-            &["--name", "--zone", "--instance-id"],
+            &["--provider", "--name", "--zone", "--instance-id"],
             true,
         ),
+        (&["preflight"], &["--provider"], true),
         (&["latency"], &["--provider", "--regions"], true),
         (&["deps"], &[], true),
+        (&["moonlight"], &[], true),
         (&["config", "path"], &[], false),
         (&["config", "list"], &["--reveal-secrets"], true),
         (&["config", "set"], &["--stdin"], true),
@@ -81,7 +83,7 @@ fn golden_contract_manifest_covers_all_gui_commands_and_flags() {
         (&["aws", "stop"], &["--instance-id"], true),
         (
             &["gcp", "destroy"],
-            &["--include-disks", "--name", "--zone"],
+            &["--include-disks", "--include-snapshots", "--name", "--zone"],
             true,
         ),
         (
@@ -94,11 +96,51 @@ fn golden_contract_manifest_covers_all_gui_commands_and_flags() {
             &["--name", "--zone", "--image-name"],
             true,
         ),
-        (&["gcp", "snapshot", "create"], &[], true),
-        (&["gcp", "watchdog"], &[], true),
-        (&["aws", "watchdog"], &[], true),
+        (
+            &["gcp", "disk", "resize"],
+            &["--games", "--boot", "--name", "--zone"],
+            true,
+        ),
+        (
+            &["gcp", "disk", "restore"],
+            &["--size", "--name", "--zone"],
+            true,
+        ),
+        (&["gcp", "disk", "delete"], &["--zone"], true),
+        (
+            &["gcp", "snapshot", "create"],
+            &["--name", "--zone", "--disk"],
+            true,
+        ),
+        (&["gcp", "snapshot", "delete"], &[], true),
+        (&["aws", "disk", "resize"], &[], true),
+        (&["aws", "disk", "delete"], &[], true),
+        (&["aws", "snapshot", "create"], &["--description"], true),
+        (&["aws", "snapshot", "delete"], &[], true),
+        (
+            &["gcp", "watchdog"],
+            &["--name", "--zone", "--sync-limits"],
+            true,
+        ),
+        (
+            &["aws", "watchdog"],
+            &["--instance-id", "--sync-limits"],
+            true,
+        ),
+        (&["own", "status"], &[], true),
+        (&["own", "wake"], &[], true),
         (&["own", "open"], &[], true),
-        (&["pair"], &[], true),
+        (&["own", "pair"], &[], true),
+        (
+            &["pair"],
+            &["--provider", "--name", "--zone", "--instance-id"],
+            true,
+        ),
+        (
+            &["pair", "status"],
+            &["--provider", "--name", "--zone", "--instance-id"],
+            true,
+        ),
     ];
 
     for (path, flags, expect_json) in gui_invocations {

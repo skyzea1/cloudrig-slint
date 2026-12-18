@@ -90,6 +90,32 @@ var (
 		ValueType:   "bool",
 		Description: "Provision a standard On-Demand VM instead of Spot",
 	}
+	flagProvider = Flag{
+		Name:        "--provider",
+		Aliases:     []string{"-p"},
+		ValueType:   "string",
+		Description: "Cloud provider override (gcp or aws)",
+	}
+	flagDisk = Flag{
+		Name:        "--disk",
+		ValueType:   "string",
+		Description: "Target persistent disk name override",
+	}
+	flagTailscaleHost = Flag{
+		Name:        "--tailscale-host",
+		ValueType:   "string",
+		Description: "Target Tailscale hostname override",
+	}
+	flagIncludeSnapshots = Flag{
+		Name:        "--include-snapshots",
+		ValueType:   "bool",
+		Description: "Also delete global disk snapshots during destroy",
+	}
+	flagSyncLimits = Flag{
+		Name:        "--sync-limits",
+		ValueType:   "bool",
+		Description: "Sync Layer 2 watchdog idle and max-session limits to cloud instance metadata",
+	}
 )
 
 // GlobalFlags lists flags parsed before command dispatch in cmd/cloudrig/main.go.
@@ -242,7 +268,7 @@ var Registry = []Command{
 				Aliases: []string{"delete"},
 				Summary: "Delete a GCP GPU VM (optionally including persistent games disk, snapshots, and schedule)",
 				JSON:    true,
-				Flags:   []Flag{flagIncludeDisks, flagName, flagZone},
+				Flags:   []Flag{flagIncludeDisks, flagIncludeSnapshots, flagName, flagZone},
 			},
 			{
 				Path:    []string{"gcp", "image"},
@@ -259,9 +285,19 @@ var Registry = []Command{
 			},
 			{
 				Path:    []string{"gcp", "disk"},
-				Summary: "Resize or restore GCP persistent disks",
+				Summary: "Attach, resize, restore, or delete GCP persistent disks",
 				JSON:    true,
 				Subcommands: []Command{
+					{
+						Path:    []string{"gcp", "disk", "attach"},
+						Summary: "Attach the persistent games disk to a GCP VM",
+						JSON:    true,
+						Flags: []Flag{
+							flagName,
+							flagZone,
+							{Name: "--size", ValueType: "int", Description: "Optional disk size in GB when creating a new disk"},
+						},
+					},
 					{
 						Path:    []string{"gcp", "disk", "resize"},
 						Summary: "Grow a GCP persistent disk to a new size in GB",
@@ -273,6 +309,7 @@ var Registry = []Command{
 							{Name: "--games", ValueType: "bool", Description: "Target the persistent games disk (default)"},
 							{Name: "--boot", ValueType: "bool", Description: "Target the VM boot disk"},
 							flagName,
+							flagZone,
 						},
 					},
 					{
@@ -284,7 +321,18 @@ var Registry = []Command{
 						},
 						Flags: []Flag{
 							{Name: "--size", ValueType: "int", Description: "Optional restored disk size in GB"},
+							flagName,
+							flagZone,
 						},
+					},
+					{
+						Path:    []string{"gcp", "disk", "delete"},
+						Summary: "Delete an unattached GCP persistent disk",
+						JSON:    true,
+						Args: []Arg{
+							{Name: "disk-name", Required: true, Description: "Persistent disk name to delete"},
+						},
+						Flags: []Flag{flagZone},
 					},
 				},
 			},
@@ -303,6 +351,7 @@ var Registry = []Command{
 						Path:    []string{"gcp", "snapshot", "create"},
 						Summary: "Create a snapshot of the persistent games disk",
 						JSON:    true,
+						Flags:   []Flag{flagName, flagZone, flagDisk},
 					},
 					{
 						Path:    []string{"gcp", "snapshot", "delete"},
@@ -316,14 +365,15 @@ var Registry = []Command{
 			},
 			{
 				Path:    []string{"gcp", "watchdog"},
-				Summary: "Attach GCP cloud-side daily stop schedule to the VM",
+				Summary: "Attach GCP cloud-side daily stop schedule or sync Layer 2 watchdog limits",
 				JSON:    true,
+				Flags:   []Flag{flagName, flagZone, flagSyncLimits},
 			},
 		},
 	},
 	{
 		Path:    []string{"aws"},
-		Summary: "AWS EC2 Spot GPU box: discover, init, start, stop, status, destroy, quota, spend",
+		Summary: "AWS EC2 Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, quota, spend",
 		JSON:    true,
 		Subcommands: []Command{
 			{
@@ -343,6 +393,11 @@ var Registry = []Command{
 				Summary:    "Fetch AWS month-to-date unblended spend from Cost Explorer",
 				JSON:       true,
 				OutputType: "aws.SpendReport",
+			},
+			{
+				Path:    []string{"aws", "test"},
+				Summary: "Test AWS authentication and configured region",
+				JSON:    true,
 			},
 			{
 				Path:       []string{"aws", "status"},
@@ -384,11 +439,76 @@ var Registry = []Command{
 				Flags:   []Flag{flagIncludeDisks, flagInstanceID},
 			},
 			{
-				Path:    []string{"aws", "watchdog"},
-				Summary: "Arm AWS EventBridge Scheduler daily stop schedule",
+				Path:    []string{"aws", "disk"},
+				Aliases: []string{"volume"},
+				Summary: "Resize or delete AWS EBS volumes",
 				JSON:    true,
+				Subcommands: []Command{
+					{
+						Path:    []string{"aws", "disk", "resize"},
+						Summary: "Grow an AWS EBS volume to a new size in GB",
+						JSON:    true,
+						Args: []Arg{
+							{Name: "volume-id", Required: true, Description: "EBS volume ID to resize"},
+							{Name: "size-gb", Required: true, Description: "New volume size in GB"},
+						},
+					},
+					{
+						Path:    []string{"aws", "disk", "delete"},
+						Summary: "Delete an unattached AWS EBS volume",
+						JSON:    true,
+						Args: []Arg{
+							{Name: "volume-id", Required: true, Description: "EBS volume ID to delete"},
+						},
+					},
+				},
+			},
+			{
+				Path:    []string{"aws", "snapshot"},
+				Summary: "List, create, or delete AWS EBS snapshots",
+				JSON:    true,
+				Subcommands: []Command{
+					{
+						Path:       []string{"aws", "snapshot", "list"},
+						Summary:    "List AWS EBS snapshots",
+						JSON:       true,
+						OutputType: "[]aws.SnapshotInfo",
+					},
+					{
+						Path:    []string{"aws", "snapshot", "create"},
+						Summary: "Create an EBS snapshot of a volume",
+						JSON:    true,
+						Args: []Arg{
+							{Name: "volume-id", Required: true, Description: "EBS volume ID to snapshot"},
+						},
+						Flags: []Flag{
+							{Name: "--description", ValueType: "string", Description: "Optional snapshot description"},
+						},
+					},
+					{
+						Path:    []string{"aws", "snapshot", "delete"},
+						Summary: "Delete an AWS EBS snapshot",
+						JSON:    true,
+						Args: []Arg{
+							{Name: "snapshot-id", Required: true, Description: "EBS snapshot ID to delete"},
+						},
+					},
+				},
+			},
+			{
+				Path:    []string{"aws", "watchdog"},
+				Summary: "Arm AWS EventBridge Scheduler daily stop schedule or sync Layer 2 watchdog limits",
+				JSON:    true,
+				Flags:   []Flag{flagInstanceID, flagSyncLimits},
 			},
 		},
+	},
+	{
+		Path:       []string{"preflight"},
+		Summary:    "verify cloud credentials, TAILSCALE_AUTH_KEY, local Tailscale login, and Moonlight readiness (--provider gcp|aws [--json])",
+		JSON:       true,
+		OutputType: "preflight.Report",
+		Flags:      []Flag{flagProvider},
 	},
 	{
 		Path:       []string{"latency"},
@@ -414,20 +534,33 @@ var Registry = []Command{
 	},
 	{
 		Path:    []string{"own"},
-		Summary: "stream to your own home PC / server via Tailscale or LAN (zero cloud cost): status, open",
+		Summary: "stream to your own home PC / server via Tailscale or LAN (zero cloud cost): status, wake, open, pair",
 		JSON:    true,
 		Subcommands: []Command{
 			{
 				Path:       []string{"own", "status"},
-				Summary:    "Show Own PC host resolution and zero-cost billing note",
+				Summary:    "Show Own PC host resolution, reachability, and zero-cost billing note",
 				JSON:       true,
 				OutputType: "own.Status",
+			},
+			{
+				Path:    []string{"own", "wake"},
+				Summary: "Send a Wake-on-LAN magic packet to your Own PC and wait for readiness",
+				JSON:    true,
 			},
 			{
 				Path:    []string{"own", "open"},
 				Aliases: []string{"start"},
 				Summary: "Launch Moonlight against your Own PC over Tailscale or LAN",
 				JSON:    true,
+			},
+			{
+				Path:    []string{"own", "pair"},
+				Summary: "Submit a 4-digit Moonlight pairing PIN to Sunshine on your Own PC",
+				JSON:    true,
+				Args: []Arg{
+					{Name: "pin", Required: true, Description: "4-digit Moonlight pairing PIN"},
+				},
 			},
 		},
 	},
@@ -454,28 +587,44 @@ var Registry = []Command{
 		Path:    []string{"destroy"},
 		Summary: "delete the active cloud box (keeps persistent GCP games disk)",
 		JSON:    true,
-		Flags:   []Flag{flagIncludeDisks, flagName, flagZone, flagInstanceID},
+		Flags:   []Flag{flagIncludeDisks, flagIncludeSnapshots, flagName, flagZone, flagInstanceID},
 	},
 	{
 		Path:    []string{"pair"},
-		Summary: "submit a 4-digit Moonlight pairing PIN directly to Sunshine over Tailscale",
+		Summary: "submit a 4-digit Moonlight pairing PIN or check Sunshine pairing status ([--provider gcp|aws] <PIN> | status)",
 		JSON:    true,
+		Flags:   []Flag{flagProvider, flagName, flagZone, flagInstanceID, flagTailscaleHost},
 		Args: []Arg{
-			{Name: "pin", Required: true, Description: "4-digit Moonlight pairing PIN"},
+			{Name: "pin", Required: false, Description: "4-digit Moonlight pairing PIN"},
 		},
+		Subcommands: []Command{
+			{
+				Path:       []string{"pair", "status"},
+				Summary:    "Check whether Moonlight is already paired with Sunshine on the target host",
+				JSON:       true,
+				OutputType: "stream.PairingStatus",
+				Flags:      []Flag{flagProvider, flagName, flagZone, flagInstanceID, flagTailscaleHost},
+			},
+		},
+	},
+	{
+		Path:    []string{"moonlight"},
+		Summary: "open the Moonlight desktop app without starting a stream",
+		JSON:    true,
 	},
 	{
 		Path:       []string{"logs"},
 		Aliases:    []string{"bootstrap-log"},
-		Summary:    "fetch live bootstrap status and recent /var/log/cloudrig-bootstrap.log over SSH",
+		Summary:    "fetch live bootstrap status and recent /var/log/cloudrig-bootstrap.log over SSH ([--provider gcp|aws] [--json])",
 		JSON:       true,
 		OutputType: "stream.BootstrapStatus",
-		Flags:      []Flag{flagName, flagZone, flagInstanceID},
+		Flags:      []Flag{flagProvider, flagName, flagZone, flagInstanceID, flagTailscaleHost},
 	},
 	{
 		Path:    []string{"ssh"},
 		Summary: "open an interactive SSH session to the cloud box over Tailscale",
 		JSON:    false,
+		Flags:   []Flag{flagProvider, flagName, flagZone, flagInstanceID, flagTailscaleHost},
 	},
 	{
 		Path:    []string{"config"},

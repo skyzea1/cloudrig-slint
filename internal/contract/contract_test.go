@@ -80,8 +80,8 @@ func TestContractMetadataIntegrity(t *testing.T) {
 	if payload.EventsVersion != contract.EventsVersion {
 		t.Fatalf("payload.EventsVersion = %d, want %d", payload.EventsVersion, contract.EventsVersion)
 	}
-	if len(payload.Commands) != 14 {
-		t.Fatalf("expected 14 top-level commands, got %d", len(payload.Commands))
+	if len(payload.Commands) != 16 {
+		t.Fatalf("expected 16 top-level commands, got %d", len(payload.Commands))
 	}
 	if len(payload.GlobalFlags) == 0 {
 		t.Fatalf("expected global_flags to be populated")
@@ -216,10 +216,12 @@ func TestContractCoversAllGUIInvocations(t *testing.T) {
 		{path: []string{"gcp", "quota"}, json: true},
 		{path: []string{"aws", "quota"}, json: true},
 		{path: []string{"aws", "spend"}, json: true},
-		{path: []string{"bootstrap-log"}, flags: []string{"--name", "--zone", "--instance-id"}, json: true},
-		{path: []string{"logs"}, flags: []string{"--name", "--zone", "--instance-id"}, json: true},
+		{path: []string{"bootstrap-log"}, flags: []string{"--provider", "--name", "--zone", "--instance-id", "--tailscale-host"}, json: true},
+		{path: []string{"logs"}, flags: []string{"--provider", "--name", "--zone", "--instance-id", "--tailscale-host"}, json: true},
+		{path: []string{"preflight"}, flags: []string{"--provider", "-p"}, json: true},
 		{path: []string{"latency"}, flags: []string{"--provider", "-p", "--regions"}, json: true},
 		{path: []string{"deps"}, json: true},
+		{path: []string{"moonlight"}, json: true},
 		{path: []string{"config", "path"}, json: false},
 		{path: []string{"config", "list"}, json: true},
 		{path: []string{"config", "set"}, flags: []string{"--stdin"}, json: true},
@@ -231,18 +233,30 @@ func TestContractCoversAllGUIInvocations(t *testing.T) {
 		{path: []string{"aws", "open"}, flags: []string{"--instance-id"}, json: true},
 		{path: []string{"gcp", "stop"}, flags: []string{"--name", "--zone"}, json: true},
 		{path: []string{"aws", "stop"}, flags: []string{"--instance-id"}, json: true},
-		{path: []string{"gcp", "destroy"}, flags: []string{"--include-disks", "--all", "--purge", "--name", "--zone"}, json: true},
+		{path: []string{"gcp", "destroy"}, flags: []string{"--include-disks", "--include-snapshots", "--all", "--purge", "--name", "--zone"}, json: true},
 		{path: []string{"aws", "destroy"}, flags: []string{"--include-disks", "--all", "--purge", "--instance-id"}, json: true},
 		{path: []string{"gcp", "image", "create"}, flags: []string{"--name", "--zone", "--image-name"}, json: true},
-		{path: []string{"gcp", "snapshot", "create"}, json: true},
-		{path: []string{"gcp", "watchdog"}, json: true},
-		{path: []string{"aws", "watchdog"}, json: true},
+		{path: []string{"gcp", "disk", "resize"}, flags: []string{"--games", "--boot", "--name", "--zone"}, json: true},
+		{path: []string{"gcp", "disk", "restore"}, flags: []string{"--size", "--name", "--zone"}, json: true},
+		{path: []string{"gcp", "disk", "delete"}, flags: []string{"--zone"}, json: true},
+		{path: []string{"gcp", "snapshot", "create"}, flags: []string{"--name", "--zone", "--disk"}, json: true},
+		{path: []string{"gcp", "snapshot", "delete"}, json: true},
+		{path: []string{"aws", "disk", "resize"}, json: true},
+		{path: []string{"aws", "disk", "delete"}, json: true},
+		{path: []string{"aws", "snapshot", "create"}, flags: []string{"--description"}, json: true},
+		{path: []string{"aws", "snapshot", "delete"}, json: true},
+		{path: []string{"gcp", "watchdog"}, flags: []string{"--name", "--zone", "--sync-limits"}, json: true},
+		{path: []string{"aws", "watchdog"}, flags: []string{"--instance-id", "--sync-limits"}, json: true},
+		{path: []string{"own", "status"}, json: true},
+		{path: []string{"own", "wake"}, json: true},
 		{path: []string{"own", "open"}, json: true},
-		{path: []string{"pair"}, json: true},
+		{path: []string{"own", "pair"}, json: true},
+		{path: []string{"pair"}, flags: []string{"--provider", "--name", "--zone", "--instance-id", "--tailscale-host"}, json: true},
+		{path: []string{"pair", "status"}, flags: []string{"--provider", "--name", "--zone", "--instance-id", "--tailscale-host"}, json: true},
 		{path: []string{"status"}, flags: []string{"--name", "--zone", "--instance-id"}, json: true},
 		{path: []string{"open"}, flags: []string{"--name", "--zone", "--instance-id"}, json: true},
 		{path: []string{"stop"}, flags: []string{"--name", "--zone", "--instance-id"}, json: true},
-		{path: []string{"destroy"}, flags: []string{"--include-disks", "--name", "--zone", "--instance-id"}, json: true},
+		{path: []string{"destroy"}, flags: []string{"--include-disks", "--include-snapshots", "--name", "--zone", "--instance-id"}, json: true},
 	}
 
 	for _, tc := range cases {
