@@ -55,6 +55,11 @@ On Windows, build `gui/assets/cloudrig.exe` first (using the **Build Windows CLI
   ```sh
   cargo test --manifest-path gui/Cargo.toml --locked
   ```
+- **Run Slint UI guardrail lint suite (runs automatically inside `cargo test` and pre-commit):**
+  ```sh
+  cargo test --manifest-path gui/Cargo.toml --test ui_guardrails
+  ```
+  (Pass `--locked` when verifying against `gui/Cargo.lock`, matching CI.)
 - **Verify lockfile sync without compiling** (useful on non-Windows hosts or for quick manifest checks):
   ```sh
   cargo metadata --manifest-path gui/Cargo.toml --locked --format-version 1 > /dev/null
@@ -115,6 +120,7 @@ Pre-commit checks are defined in `lefthook.yml` and run in parallel, scoped by s
 - `rust-fmt`: checks Rust formatting (including `gui/rustfmt.toml` updates).
 - `rust-clippy` and `rust-test`: run `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` against `gui/Cargo.toml`.
 - `shell-check`: runs `bash -n` and `shellcheck --severity=warning` on staged shell scripts.
+- `slint-ui-guardrails`: runs `cargo test --manifest-path gui/Cargo.toml --test ui_guardrails` on staged `.slint` files under `gui/ui/`.
 - `secret-files`: blocks staged credential files matching `.gitignore` patterns.
 
 - **Install Lefthook (native binary, no Python/WSL/Docker required):**
@@ -155,11 +161,22 @@ Every push to `main` cuts an automated versioned Windows release (with patch/min
 
 ## Guardrails
 
-- **Strict mode only:** Do not weaken, disable, or bypass `gofmt` (including non-zero exit codes on syntax errors), `go vet`, `go test`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, `bash -n`, or `shellcheck --severity=warning`.
+- **Strict mode only:** Do not weaken, disable, or bypass `gofmt` (including non-zero exit codes on syntax errors), `go vet`, `go test`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, `cargo test --manifest-path gui/Cargo.toml --test ui_guardrails`, `bash -n`, or `shellcheck --severity=warning`.
 - **Strict PowerShell native errors (PowerShell 7.4+):** Both `verify` and `build-windows` in `.github/workflows/windows-build.yml` enforce `$ErrorActionPreference = 'Stop'` and `$PSNativeCommandUseErrorActionPreference = $true` via job-level `defaults.run.shell`. Do not override the job default with a plain `shell: pwsh`, enable the same preference variables in local PowerShell build scripts, and materialize native command output into an array (`@(...)`) before piping to early-terminating cmdlets such as `Select-Object -First 1`.
 - **Preserve existing lint directives:** Keep intentional lint attributes such as `#[allow(clippy::too_many_arguments)]` in `gui/build.rs`.
 - **Never commit secrets:** The `secret-files` pre-commit hook blocks staged paths matching `.gitignore` credential patterns (`.env`, `*.pem`, `*.key`, `*service-account*.json`, `gcp-key.json`). Keep `.env.example` sanitized.
 - **Native Windows stack:** Keep tooling and scripts compatible with native Windows PowerShell and Git Bash without introducing Python, WSL, or Docker dependencies.
+
+### Slint UI Anti-Slop Guardrails (`gui/ui/`)
+
+Follow `docs/UI_STYLE_GUIDE.md` for all edits under `gui/ui/` and `gui/ui/tabs/`. The Rust integration test `gui/tests/ui_guardrails.rs` enforces these rules automatically in `lefthook` and CI (using a checked-in ratchet baseline at `gui/tests/ui_guardrails_baseline.txt` that must only shrink, never grow):
+
+- **No nested `Card` wrappers:** Keep each screen section to a single `Card` depth; use `Divider`, `DataTable`, or subtle recessed `Rectangle` strips inside a `Card` instead of nesting `Card` inside `Card`.
+- **No decorative all-caps eyebrow labels:** Do not add `letter-spacing` micro-eyebrow headers; use `SectionHeading` (levels 1–3) and concise subtitles for hierarchy.
+- **No emoji or Unicode icon chrome in `text:` strings:** Do not embed emojis (e.g., `🚀`, `✅`) or non-ASCII symbol markers (e.g., `●`, `✓`, `✕`, `↻`, `○`) inside `text:` strings; rely on semantic `Theme` colors, `StatusPill`, and plain copy.
+- **No redundant `StatusPill` clusters:** Show one concise primary status indicator per section header instead of stacking multiple competing `StatusPill` badges.
+- **No gratuitous gradients or drop shadows:** Do not add `linear-gradient`, `radial-gradient`, or `drop-shadow-*` declarations outside approved floating overlay rules (such as `AccessibleToast`).
+- **No hardcoded style literals outside `gui/ui/theme.slint`:** Use `Theme.*` tokens for colors, `padding*`, `spacing`, `border-radius`, and `font-size` instead of raw hex literals or pixel literals (beyond `0px` zero resets and documented primitive exceptions in `docs/UI_STYLE_GUIDE.md`).
 
 ## Autonomous Execution & CI Loop Protocol
 
