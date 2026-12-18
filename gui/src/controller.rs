@@ -18077,33 +18077,35 @@ exit /b 0\r\n",
     #[test]
     fn non_stockout_errors_clear_stale_spot_stockout_immediately() {
         run_on_ui_thread(|| {
+            let _fake = FakeBackend::new();
             let (ui, mut ctrl) = setup_ui_and_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
             let state = ui.global::<AppState>();
             let gen = ctrl.provider_generation;
 
             // 1. Trigger SpotStockout via ActionFinished
             let action_id = ctrl.begin_action();
-            ctrl.tx
-                .send(BackendEvent::ActionFinished {
-                    action_id,
-                    ok: false,
-                    cancelled: false,
-                    message: "Create GCP VM failed".into(),
-                    error: Some(StructuredError {
-                        message: String::new(),
+            tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: false,
+                message: "Create GCP VM failed".into(),
+                error: Some(StructuredError {
+                    message: String::new(),
 
-                        code: None,
+                    code: None,
 
-                        category: None,
+                    category: None,
 
-                        hint: Some("Spot capacity exhausted.".into()),
+                    hint: Some("Spot capacity exhausted.".into()),
 
-                        recovery: Some(crate::state::ErrorRecovery::SpotStockout {
-                            exhausted_zones: vec!["asia-southeast1-a".into()],
-                        }),
+                    recovery: Some(crate::state::ErrorRecovery::SpotStockout {
+                        exhausted_zones: vec!["asia-southeast1-a".into()],
                     }),
-                })
-                .unwrap();
+                }),
+            })
+            .unwrap();
             ctrl.poll_events(&ui);
 
             assert_eq!(state.get_error_hint_kind().as_str(), "stockout");
@@ -18111,13 +18113,12 @@ exit /b 0\r\n",
 
             // 2. Trigger QuotaError while on SafetyTab (tab 3) -> must clear stale stockout immediately
             state.set_active_tab(3);
-            ctrl.tx
-                .send(BackendEvent::QuotaError {
-                    provider: Provider::Gcp,
-                    generation: gen,
-                    error: "quota API unavailable".into(),
-                })
-                .unwrap();
+            tx.send(BackendEvent::QuotaError {
+                provider: Provider::Gcp,
+                generation: gen,
+                error: "quota API unavailable".into(),
+            })
+            .unwrap();
             ctrl.poll_events(&ui);
 
             assert_ne!(state.get_error_hint_kind().as_str(), "stockout");
@@ -18129,38 +18130,36 @@ exit /b 0\r\n",
 
             // 3. Re-arm stockout and verify StatusError clears it even without a specific hint
             let action_id2 = ctrl.begin_action();
-            ctrl.tx
-                .send(BackendEvent::ActionFinished {
-                    action_id: action_id2,
-                    ok: false,
-                    cancelled: false,
-                    message: "Create GCP VM failed".into(),
-                    error: Some(StructuredError {
-                        message: String::new(),
+            tx.send(BackendEvent::ActionFinished {
+                action_id: action_id2,
+                ok: false,
+                cancelled: false,
+                message: "Create GCP VM failed".into(),
+                error: Some(StructuredError {
+                    message: String::new(),
 
-                        code: None,
+                    code: None,
 
-                        category: None,
+                    category: None,
 
-                        hint: Some("Spot capacity exhausted.".into()),
+                    hint: Some("Spot capacity exhausted.".into()),
 
-                        recovery: Some(crate::state::ErrorRecovery::SpotStockout {
-                            exhausted_zones: vec![],
-                        }),
+                    recovery: Some(crate::state::ErrorRecovery::SpotStockout {
+                        exhausted_zones: vec![],
                     }),
-                })
-                .unwrap();
+                }),
+            })
+            .unwrap();
             ctrl.poll_events(&ui);
             assert_eq!(state.get_error_hint_kind().as_str(), "stockout");
 
-            ctrl.tx
-                .send(BackendEvent::StatusError {
-                    provider: Provider::Gcp,
-                    generation: gen,
-                    target_generation: ctrl.target_generation,
-                    error: "transient network reset".into(),
-                })
-                .unwrap();
+            tx.send(BackendEvent::StatusError {
+                provider: Provider::Gcp,
+                generation: gen,
+                target_generation: ctrl.target_generation,
+                error: "transient network reset".into(),
+            })
+            .unwrap();
             ctrl.poll_events(&ui);
             assert_eq!(state.get_error_hint_kind().as_str(), "none");
             assert!(state.get_error_hint_ondemand_label().is_empty());
