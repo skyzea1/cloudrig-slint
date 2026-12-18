@@ -21,6 +21,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
+	"github.com/skyzea1/cloudrig-slint/internal/ledger"
 	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
@@ -36,19 +37,21 @@ var (
 	projectsAPIEndpoint         = "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE"
 	discoverComputeBaseURL      = ""
 	discoverAccessToken         = accessTokenWithExpiry
-	discoverFetchUSDToMYR       = fx.FetchUSDToMYR
+	discoverFetchUSDToMYR       func(context.Context, *http.Client) float64
+	discoverFetchUSDToMYRStatus = fx.FetchUSDToMYRWithStatus
 	discoverFetchProjectsGcloud = fetchProjectsGcloud
 	discoverNewHTTPClient       = func() *http.Client { return &http.Client{Timeout: 30 * time.Second} }
 )
 
 // DiskInfo describes an existing GCP Compute Engine persistent disk.
 type DiskInfo struct {
-	Name   string `json:"name"`
-	Zone   string `json:"zone,omitempty"`
-	SizeGB string `json:"size_gb"`
-	Type   string `json:"type"`
-	Status string `json:"status"`
-	InUse  bool   `json:"in_use"`
+	Name       string `json:"name"`
+	Zone       string `json:"zone,omitempty"`
+	SizeGB     string `json:"size_gb"`
+	Type       string `json:"type"`
+	Status     string `json:"status"`
+	InUse      bool   `json:"in_use"`
+	AttachedTo string `json:"attached_to,omitempty"`
 }
 
 // VMInfo summarizes an existing GCP Compute Engine VM in a zone.
@@ -58,6 +61,7 @@ type VMInfo struct {
 	Status      string `json:"status"`
 	MachineType string `json:"machine_type"`
 	GPUType     string `json:"gpu_type,omitempty"`
+	GPUCount    int    `json:"gpu_count,omitempty"`
 	ExternalIP  string `json:"external_ip,omitempty"`
 	Spot        bool   `json:"spot,omitempty"`
 }
@@ -72,6 +76,8 @@ type FirewallInfo struct {
 // DiscoveryResult holds live account metadata for GUI dropdown selectors.
 type DiscoveryResult struct {
 	Provider    string          `json:"provider"`
+	SyncStatus  string          `json:"sync_status"` // "ok" | "partial" | "failed"
+	FatalError  string          `json:"fatal_error,omitempty"`
 	Projects    []string        `json:"projects"`
 	Zones       []string        `json:"zones"`
 	Presets     []MachinePreset `json:"presets"`
@@ -81,6 +87,7 @@ type DiscoveryResult struct {
 	Firewalls   []FirewallInfo  `json:"firewalls"`
 	Schedules   []ScheduleInfo  `json:"schedules"`
 	USDToMYR    float64         `json:"usd_to_myr,omitempty"`
+	FXFallback  bool            `json:"fx_fallback,omitempty"`
 	LivePricing bool            `json:"live_pricing,omitempty"`
 	Warnings    []string        `json:"warnings,omitempty"`
 }
@@ -131,19 +138,27 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 
 	// Fetch FX rate in the background without blocking token-dependent GCP work.
 	var (
-		fxRate float64
-		fxWG   sync.WaitGroup
+		fxRate     float64
+		fxFallback bool
+		fxWG       sync.WaitGroup
 	)
 	fxWG.Add(1)
 	go func() {
 		defer fxWG.Done()
-		fxRate = discoverFetchUSDToMYR(ctx, httpClient)
+		if discoverFetchUSDToMYR != nil {
+			fxRate = discoverFetchUSDToMYR(ctx, httpClient)
+		} else {
+			fxRate, fxFallback = discoverFetchUSDToMYRStatus(ctx, httpClient)
+		}
 	}()
 
 	tok, tokExp, tokErr := discoverAccessToken(ctx, credFile)
 	if tokErr != nil {
 		fxWG.Wait()
 		res.USDToMYR = fxRate
+		res.FXFallback = fxFallback
+		res.SyncStatus = "failed"
+		res.FatalError = tokErr.Error()
 		res.Warnings = append(res.Warnings, tokErr.Error())
 		res.Projects = sortedKeys(projSet)
 		res.Zones = sortedKeys(zoneSet)
@@ -434,12 +449,46 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		}
 		if disksErr == nil {
 			res.Disks = disks
+		} else {
+			res.Warnings = append(res.Warnings, "disks: "+disksErr.Error())
 		}
 		if snapsErr == nil {
 			res.Snapshots = snaps
+		} else {
+			res.Warnings = append(res.Warnings, "snapshots: "+snapsErr.Error())
+		}
+		if disksErr == nil || snapsErr == nil {
+			diskUsages := make([]ledger.DiskUsage, 0, len(res.Disks))
+			for _, d := range res.Disks {
+				diskUsages = append(diskUsages, ledger.DiskUsage{
+					SizeGB:   ledger.ParseSizeGB(d.SizeGB),
+					DiskType: d.Type,
+				})
+			}
+			snapUsages := make([]ledger.SnapshotUsage, 0, len(res.Snapshots))
+			for _, s := range res.Snapshots {
+				snapUsages = append(snapUsages, ledger.SnapshotUsage{
+					StorageMB:  s.StorageMB,
+					DiskSizeGB: ledger.ParseSizeGB(s.DiskSizeGB),
+				})
+			}
+			ledger.UpdateStorageBestEffort("gcp", diskUsages, snapUsages, time.Now().UTC())
 		}
 		res.Firewalls = firewalls
 		res.Schedules = schedules
+
+		if vmsErr != nil && disksErr != nil && len(res.Presets) == 0 {
+			res.SyncStatus = "failed"
+			res.FatalError = vmsErr.Error()
+		} else if vmsErr != nil || disksErr != nil || snapsErr != nil || billingErr != nil || len(res.Warnings) > 0 {
+			res.SyncStatus = "partial"
+		} else {
+			res.SyncStatus = "ok"
+		}
+	} else {
+		res.SyncStatus = "failed"
+		res.FatalError = "no GCP project configured or discovered"
+		res.Warnings = append(res.Warnings, res.FatalError)
 	}
 
 	if configuredProj != "" {
@@ -452,6 +501,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 
 	fxWG.Wait()
 	res.USDToMYR = fxRate
+	res.FXFallback = fxFallback
 	res.Zones = sortedKeys(zoneSet)
 	return res
 }
@@ -1726,8 +1776,14 @@ func vmInfoFromInstance(it gceInstanceResp, zone string) VMInfo {
 		extIP = it.NetworkInterfaces[0].AccessConfigs[0].NatIP
 	}
 	gpu := ""
-	if len(it.GuestAccelerators) > 0 {
-		gpu = shortName(it.GuestAccelerators[0].AcceleratorType)
+	gpuCount := 0
+	for _, acc := range it.GuestAccelerators {
+		if gpu == "" && acc.AcceleratorType != "" {
+			gpu = shortName(acc.AcceleratorType)
+		}
+		if acc.AcceleratorCount > 0 {
+			gpuCount += acc.AcceleratorCount
+		}
 	}
 	return VMInfo{
 		Name:        it.Name,
@@ -1735,6 +1791,7 @@ func vmInfoFromInstance(it gceInstanceResp, zone string) VMInfo {
 		Status:      it.Status,
 		MachineType: shortName(it.MachineType),
 		GPUType:     gpu,
+		GPUCount:    gpuCount,
 		ExternalIP:  extIP,
 		Spot:        it.Scheduling.ProvisioningModel == "SPOT" || it.Scheduling.Preemptible,
 	}
@@ -1801,13 +1858,21 @@ func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
 }
 
 func diskInfoFromResp(d gceDiskResp, zone string) DiskInfo {
+	attachedTo := ""
+	for _, u := range d.Users {
+		if name := strings.TrimSpace(shortName(u)); name != "" {
+			attachedTo = name
+			break
+		}
+	}
 	return DiskInfo{
-		Name:   d.Name,
-		Zone:   zone,
-		SizeGB: d.SizeGb,
-		Type:   shortName(d.Type),
-		Status: d.Status,
-		InUse:  len(d.Users) > 0,
+		Name:       d.Name,
+		Zone:       zone,
+		SizeGB:     d.SizeGb,
+		Type:       shortName(d.Type),
+		Status:     d.Status,
+		InUse:      len(d.Users) > 0,
+		AttachedTo: attachedTo,
 	}
 }
 

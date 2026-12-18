@@ -132,6 +132,8 @@ pub fn disk_type_to_env(provider: Provider, index: i32) -> &'static str {
     }
 }
 
+pub const GCP_SNAPSHOT_USD_PER_GB_MO: f64 = 0.026;
+
 pub fn disk_rate_and_label(provider: Provider, index: i32) -> (f64, &'static str) {
     let opt = match provider {
         Provider::Gcp => disk_option(GCP_DISK_TYPES, index),
@@ -140,12 +142,55 @@ pub fn disk_rate_and_label(provider: Provider, index: i32) -> (f64, &'static str
     (opt.rate_usd, opt.env_value)
 }
 
+pub fn disk_rate_usd_for_type(provider: Provider, disk_type: &str) -> f64 {
+    let trimmed = disk_type.trim();
+    let options = match provider {
+        Provider::Gcp => GCP_DISK_TYPES,
+        Provider::Aws => AWS_DISK_TYPES,
+    };
+    options
+        .iter()
+        .find(|opt| opt.env_value.eq_ignore_ascii_case(trimmed))
+        .unwrap_or(&options[0])
+        .rate_usd
+}
+
 pub fn disk_display_label(provider: Provider, index: i32) -> &'static str {
     let opt = match provider {
         Provider::Gcp => disk_option(GCP_DISK_TYPES, index),
         Provider::Aws => disk_option(AWS_DISK_TYPES, index),
     };
     opt.display_label
+}
+
+pub fn disk_rate_and_display_for_type(provider: Provider, raw_type: &str) -> (f64, String) {
+    let trimmed = raw_type.trim();
+    let options = match provider {
+        Provider::Gcp => GCP_DISK_TYPES,
+        Provider::Aws => AWS_DISK_TYPES,
+    };
+    if let Some(opt) = options
+        .iter()
+        .find(|opt| opt.env_value.eq_ignore_ascii_case(trimmed))
+    {
+        return (opt.rate_usd, opt.display_label.to_string());
+    }
+    match (provider, trimmed.to_ascii_lowercase().as_str()) {
+        (Provider::Gcp, "pd-extreme") => (0.125, "Extreme SSD".to_string()),
+        (Provider::Gcp, "hyperdisk-balanced") => (0.08, "Hyperdisk Balanced".to_string()),
+        (Provider::Aws, "io1") => (0.125, "High-Speed IOPS SSD".to_string()),
+        (Provider::Aws, "st1") => (0.045, "Throughput HDD".to_string()),
+        (Provider::Aws, "sc1") => (0.015, "Cold HDD".to_string()),
+        _ => {
+            let fallback = &options[0];
+            let label = if trimmed.is_empty() {
+                fallback.display_label.to_string()
+            } else {
+                trimmed.to_string()
+            };
+            (fallback.rate_usd, label)
+        }
+    }
 }
 
 pub fn vm_os_mode_to_env(index: i32) -> &'static str {
@@ -314,10 +359,29 @@ pub struct SafetySettings {
     pub auto_stop_on_exit: bool,
     pub idle_min: String,
     pub max_session_hours: String,
+    pub monthly_budget_usd: String,
+    pub session_budget_usd: String,
+    pub budget_alert_pct: String,
     pub gcp_daily_stop_cron: String,
     pub gcp_timezone: String,
     pub aws_daily_stop_cron: String,
     pub aws_timezone: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MachineSettings {
+    pub provider: Provider,
+    pub vm_os_mode_index: i32,
+    pub win_dd_image_url: String,
+    pub use_spot: bool,
+    pub gcp_disk_gb: String,
+    pub gcp_games_disk_gb: String,
+    pub gcp_disk_type_index: i32,
+    pub gcp_network_tier_index: i32,
+    pub gcp_gpu_count: String,
+    pub aws_disk_gb: String,
+    pub aws_games_disk_gb: String,
+    pub aws_disk_type_index: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -435,6 +499,15 @@ pub fn serialize_safety_settings(
             "GAME_MAX_SESSION_HOURS".into(),
             s.max_session_hours.trim().into(),
         ),
+        (
+            "MONTHLY_BUDGET_USD".into(),
+            s.monthly_budget_usd.trim().into(),
+        ),
+        (
+            "SESSION_BUDGET_USD".into(),
+            s.session_budget_usd.trim().into(),
+        ),
+        ("BUDGET_ALERT_PCT".into(), s.budget_alert_pct.trim().into()),
     ];
     if include_gcp_schedule {
         entries.push((
@@ -449,6 +522,47 @@ pub fn serialize_safety_settings(
             s.aws_daily_stop_cron.trim().into(),
         ));
         entries.push(("AWS_TIMEZONE".into(), s.aws_timezone.trim().into()));
+    }
+    entries
+}
+
+pub fn serialize_machine_settings(s: &MachineSettings) -> Vec<(String, String)> {
+    let mut entries = vec![
+        (
+            "VM_OS_MODE".into(),
+            vm_os_mode_to_env(s.vm_os_mode_index).into(),
+        ),
+        ("WIN_DD_IMAGE_URL".into(), s.win_dd_image_url.trim().into()),
+        (spot_key(s.provider).into(), bool_to_env(s.use_spot).into()),
+    ];
+    match s.provider {
+        Provider::Gcp => {
+            entries.push(("GCP_DISK_GB".into(), s.gcp_disk_gb.trim().into()));
+            entries.push((
+                "GCP_GAMES_DISK_GB".into(),
+                s.gcp_games_disk_gb.trim().into(),
+            ));
+            entries.push((
+                "GCP_DISK_TYPE".into(),
+                gcp_disk_type_to_env(s.gcp_disk_type_index).into(),
+            ));
+            entries.push((
+                "GCP_NETWORK_TIER".into(),
+                gcp_network_tier_to_env(s.gcp_network_tier_index).into(),
+            ));
+            entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
+        }
+        Provider::Aws => {
+            entries.push(("AWS_DISK_GB".into(), s.aws_disk_gb.trim().into()));
+            entries.push((
+                "AWS_GAMES_DISK_GB".into(),
+                s.aws_games_disk_gb.trim().into(),
+            ));
+            entries.push((
+                "AWS_DISK_TYPE".into(),
+                aws_disk_type_to_env(s.aws_disk_type_index).into(),
+            ));
+        }
     }
     entries
 }
@@ -710,6 +824,9 @@ mod tests {
             auto_stop_on_exit: false,
             idle_min: " 20 ".into(),
             max_session_hours: " 4 ".into(),
+            monthly_budget_usd: " 30 ".into(),
+            session_budget_usd: " 5.50 ".into(),
+            budget_alert_pct: " 80 ".into(),
             gcp_daily_stop_cron: " 0 3 * * * ".into(),
             gcp_timezone: " UTC ".into(),
             aws_daily_stop_cron: " 30 5 * * * ".into(),
@@ -721,6 +838,9 @@ mod tests {
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
                 ("GAME_MAX_SESSION_HOURS".into(), "4".into()),
+                ("MONTHLY_BUDGET_USD".into(), "30".into()),
+                ("SESSION_BUDGET_USD".into(), "5.50".into()),
+                ("BUDGET_ALERT_PCT".into(), "80".into()),
             ]
         );
         assert_eq!(
@@ -729,6 +849,9 @@ mod tests {
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
                 ("GAME_MAX_SESSION_HOURS".into(), "4".into()),
+                ("MONTHLY_BUDGET_USD".into(), "30".into()),
+                ("SESSION_BUDGET_USD".into(), "5.50".into()),
+                ("BUDGET_ALERT_PCT".into(), "80".into()),
                 ("GCP_DAILY_STOP_CRON".into(), "0 3 * * *".into()),
                 ("GCP_TIMEZONE".into(), "UTC".into()),
             ]
@@ -739,6 +862,9 @@ mod tests {
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
                 ("GAME_MAX_SESSION_HOURS".into(), "4".into()),
+                ("MONTHLY_BUDGET_USD".into(), "30".into()),
+                ("SESSION_BUDGET_USD".into(), "5.50".into()),
+                ("BUDGET_ALERT_PCT".into(), "80".into()),
                 ("AWS_DAILY_STOP_CRON".into(), "30 5 * * *".into()),
                 ("AWS_TIMEZONE".into(), "America/New_York".into()),
             ]
@@ -794,6 +920,9 @@ mod tests {
                 auto_stop_on_exit: true,
                 idle_min: " 15 ".into(),
                 max_session_hours: " 6 ".into(),
+                monthly_budget_usd: " 0 ".into(),
+                session_budget_usd: " 0 ".into(),
+                budget_alert_pct: " 80 ".into(),
                 gcp_daily_stop_cron: " 0 4 * * * ".into(),
                 gcp_timezone: " Asia/Kuala_Lumpur ".into(),
                 aws_daily_stop_cron: " 0 5 * * * ".into(),
@@ -842,6 +971,9 @@ mod tests {
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "1".into()),
                 ("GAME_IDLE_MIN".into(), "15".into()),
                 ("GAME_MAX_SESSION_HOURS".into(), "6".into()),
+                ("MONTHLY_BUDGET_USD".into(), "0".into()),
+                ("SESSION_BUDGET_USD".into(), "0".into()),
+                ("BUDGET_ALERT_PCT".into(), "80".into()),
                 ("GCP_DAILY_STOP_CRON".into(), "0 4 * * *".into()),
                 ("GCP_TIMEZONE".into(), "Asia/Kuala_Lumpur".into()),
                 ("AWS_DAILY_STOP_CRON".into(), "0 5 * * *".into()),
@@ -875,5 +1007,72 @@ mod tests {
         assert_eq!(normalize_text_scale(f32::NAN), 1.0);
         assert_eq!(parse_text_scale("invalid"), 1.0);
         assert_eq!(parse_text_scale(" 2.0 "), 2.0);
+    }
+
+    #[test]
+    fn serialize_machine_settings_emits_only_local_keys() {
+        let mut machine = MachineSettings {
+            provider: Provider::Gcp,
+            vm_os_mode_index: 1,
+            win_dd_image_url: " https://example.com/win.vhd.gz ".into(),
+            use_spot: false,
+            gcp_disk_gb: " 90 ".into(),
+            gcp_games_disk_gb: " 250 ".into(),
+            gcp_disk_type_index: 1,
+            gcp_network_tier_index: 1,
+            gcp_gpu_count: " 2 ".into(),
+            aws_disk_gb: " 120 ".into(),
+            aws_games_disk_gb: " 300 ".into(),
+            aws_disk_type_index: 2,
+        };
+
+        let gcp_entries = serialize_machine_settings(&machine);
+        assert_eq!(
+            gcp_entries,
+            vec![
+                ("VM_OS_MODE".into(), "windows".into()),
+                (
+                    "WIN_DD_IMAGE_URL".into(),
+                    "https://example.com/win.vhd.gz".into()
+                ),
+                ("GCP_SPOT".into(), "0".into()),
+                ("GCP_DISK_GB".into(), "90".into()),
+                ("GCP_GAMES_DISK_GB".into(), "250".into()),
+                ("GCP_DISK_TYPE".into(), "pd-ssd".into()),
+                ("GCP_NETWORK_TIER".into(), "PREMIUM".into()),
+                ("GCP_GPU_COUNT".into(), "2".into()),
+            ]
+        );
+        assert!(
+            !gcp_entries
+                .iter()
+                .any(|(k, _)| k == "GCP_PROJECT" || k == "WIN_PASSWORD" || k.starts_with("AWS_")),
+            "GCP machine serialization must not include non-machine or AWS keys"
+        );
+
+        machine.provider = Provider::Aws;
+        machine.vm_os_mode_index = 0;
+        machine.use_spot = true;
+        let aws_entries = serialize_machine_settings(&machine);
+        assert_eq!(
+            aws_entries,
+            vec![
+                ("VM_OS_MODE".into(), "linux".into()),
+                (
+                    "WIN_DD_IMAGE_URL".into(),
+                    "https://example.com/win.vhd.gz".into()
+                ),
+                ("AWS_SPOT".into(), "1".into()),
+                ("AWS_DISK_GB".into(), "120".into()),
+                ("AWS_GAMES_DISK_GB".into(), "300".into()),
+                ("AWS_DISK_TYPE".into(), "io2".into()),
+            ]
+        );
+        assert!(
+            !aws_entries.iter().any(|(k, _)| k == "AWS_INSTANCE_NAME"
+                || k == "WIN_PASSWORD"
+                || k.starts_with("GCP_")),
+            "AWS machine serialization must not include non-machine or GCP keys"
+        );
     }
 }
