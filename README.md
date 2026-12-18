@@ -17,13 +17,13 @@ Spin up Spot GPU gaming VMs on Google Cloud (GCP) or Amazon Web Services (AWS), 
 
 - **Native Windows Installer & Portable App:** Install without admin UAC prompts or run the single-file portable executable for a fast, keyboard-accessible dark UI with seven focused views.
 
-- **Live Cloud GPU Discovery & Spot Fallback:** Queries real-time GCP and AWS GPU availability, pricing in USD or MYR, and regional latency. Automatically retries other zones on Spot stockouts without silently switching to On-Demand.
+- **Live Cloud GPU Discovery & Spot Fallback:** Queries real-time GCP and AWS GPU availability, pricing in USD or MYR (with explicit offline FX fallback indicators), and regional latency. Automatically retries other zones on Spot stockouts without silently switching to On-Demand.
 
 - **Linux, Windows 11 Pro & Own PC Modes:** Provision automated Ubuntu or Windows 11 Pro cloud rigs with persistent games disks and reusable custom images, or stream at $0.00/hr from your home PC over LAN or Tailscale.
 
 - **Dynamic Display Matching & Guided Setup:** Automatically matches your local monitor resolution and refresh rate in Moonlight, and installs or repairs required Windows tools directly from the Setup tab with live progress.
 
-- **Multi-VM Control, Quotas & Spending Visibility:** Check live GPU quotas, switch between multiple VMs from Home or Spending, inspect live bootstrap logs, and estimate monthly compute, storage, and streaming egress costs.
+- **Multi-VM Control, Quotas, Budget Guards & Spending Visibility:** Check live GPU quotas, switch between multiple VMs from Home or Spending, track month-to-date AWS and local estimated GCP spend with monthly/per-session budget caps, view ongoing disk/snapshot storage burn, and inspect live bootstrap logs.
 
 - **Hardened Security & Signed 1-Click Updates:** Protects credentials with owner-only storage, Tailscale-scoped firewall rules, and automatic log redaction, alongside Ed25519-verified in-app updates.
 

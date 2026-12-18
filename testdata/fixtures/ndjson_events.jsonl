@@ -1,5 +1,5 @@
 {"t":"step","id":"gcp-start","state":"running","text":"Starting GCP VM...","ts":"2026-01-01T00:00:00Z"}
 {"t":"step","id":"gcp-start","state":"ok","text":"GCP VM is running","ts":"2026-01-01T00:00:01Z"}
-{"t":"warn","text":"Quota nearly exhausted","ts":"2026-01-01T00:00:03Z"}
+{"t":"warn","text":"Quota nearly exhausted","code":"GPU_QUOTA_EXCEEDED","category":"quota","hint":"Your cloud GPU quota is 0 or full. Open the Safety tab -> Check Live GPU Quotas to see which quota needs a limit increase.","recovery":"check_quota","ts":"2026-01-01T00:00:03Z"}
 {"t":"error","text":"Instance not found","ts":"2026-01-01T00:00:04Z"}
 {"t":"end","rc":0,"ts":"2026-01-01T00:00:05Z"}

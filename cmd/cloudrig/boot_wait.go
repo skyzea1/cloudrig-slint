@@ -29,6 +29,10 @@ type vmStatusSnapshot struct {
 	VMLabel           string
 	Zone              string
 	VMName            string
+	Name              string
+	InstanceID        string
+	MachineType       string
+	EstHourlyUSD      float64
 }
 
 type bootWaitConfig struct {

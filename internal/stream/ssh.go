@@ -2,10 +2,12 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
 
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
@@ -118,14 +120,94 @@ func parseBootstrapLogOutput(host, raw string) *BootstrapStatus {
 // /var/log/cloudrig-bootstrap.log.
 func FetchBootstrapLog(ctx context.Context, host, osMode string) (*BootstrapStatus, error) {
 	if host == "" {
-		return nil, fmt.Errorf("no Tailscale/external host IP found — is the VM running?")
+		return nil, diag.New(
+			diag.CodeSSHTailscaleOffline,
+			"No Tailscale or external host IP found for VM",
+			"Ensure the VM is running and Tailscale is connected, then click Sync Cloud.",
+			"",
+			nil,
+		)
 	}
 	target, remoteCmd := buildBootstrapLogSSHSpec(host, osMode)
 	out, err := runSSHOutput(ctx, target, remoteCmd)
 	if err != nil {
-		return nil, fmt.Errorf("ssh to %s failed (VM may still be booting): %s: %w", target, RedactSecrets(strings.TrimSpace(string(out))), err)
+		return nil, classifySSHError(target, host, string(out), err)
 	}
 	return parseBootstrapLogOutput(host, string(out)), nil
+}
+
+func classifySSHError(target, host, rawOut string, err error) *diag.DiagnosticError {
+	redacted := RedactSecrets(strings.TrimSpace(rawOut))
+	detail := redacted
+	if detail == "" && err != nil {
+		detail = err.Error()
+	}
+	lower := strings.ToLower(detail)
+
+	switch {
+	case strings.Contains(lower, "remote host identification has changed") ||
+		strings.Contains(lower, "host key verification failed") ||
+		strings.Contains(lower, "offending") ||
+		strings.Contains(lower, "man-in-the-middle"):
+		return diag.New(
+			diag.CodeSSHHostKeyMismatch,
+			fmt.Sprintf("SSH to %s failed: Host key verification failed", target),
+			fmt.Sprintf("The VM host key changed after recreation. Run `ssh-keygen -R %s` and retry.", host),
+			detail,
+			err,
+		)
+	case strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "authentication failed") ||
+		strings.Contains(lower, "no more authentication methods") ||
+		strings.Contains(lower, "publickey"):
+		return diag.New(
+			diag.CodeSSHAuthFailed,
+			fmt.Sprintf("SSH to %s failed: Authentication failed", target),
+			"Verify Tailscale SSH is enabled on your tailnet or check that your SSH key is authorized for the VM.",
+			detail,
+			err,
+		)
+	case strings.Contains(lower, "no route to host") ||
+		strings.Contains(lower, "network is unreachable") ||
+		strings.Contains(lower, "host is down") ||
+		strings.Contains(lower, "could not resolve hostname") ||
+		strings.Contains(lower, "temporary failure in name resolution") ||
+		strings.Contains(lower, "tailscale"):
+		return diag.New(
+			diag.CodeSSHTailscaleOffline,
+			fmt.Sprintf("SSH to %s failed: Tailscale peer is offline or unreachable", target),
+			"Ensure Tailscale is connected on this PC and the VM has finished booting.",
+			detail,
+			err,
+		)
+	case errors.Is(err, context.DeadlineExceeded) ||
+		strings.Contains(lower, "connection timed out") ||
+		strings.Contains(lower, "operation timed out") ||
+		strings.Contains(lower, "timed out"):
+		return diag.New(
+			diag.CodeSSHTimeout,
+			fmt.Sprintf("SSH to %s failed: Connection timed out", target),
+			"The VM may still be booting or Tailscale routing is not ready yet. Wait 1-2 minutes and retry Check Bootstrap.",
+			detail,
+			err,
+		)
+	case strings.Contains(lower, "connection refused"):
+		return diag.New(
+			diag.CodeSSHBootstrapFailed,
+			fmt.Sprintf("SSH to %s failed: Connection refused (VM may still be booting)", target),
+			"Wait 1-2 minutes for the VM SSH service to start, then retry Check Bootstrap.",
+			detail,
+			err,
+		)
+	default:
+		return diag.New(
+			diag.CodeSSHBootstrapFailed,
+			fmt.Sprintf("SSH bootstrap log fetch failed for %s", target),
+			"Verify the VM is running and reachable over Tailscale, then retry Check Bootstrap.",
+			detail,
+			err,
+		)
+	}
 }
 
 // OpenSSH launches an interactive SSH session to the cloud VM, using
