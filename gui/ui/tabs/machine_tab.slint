@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, MetricTile, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, MetricTile, LiveStatusText, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component MachineTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -636,6 +636,9 @@ export component MachineTab inherits VerticalLayout {
             border-width: 1px;
             border-radius: Theme.radius-md;
             vertical-stretch: 0;
+            accessible-role: region;
+            accessible-label: "Region latency test status";
+            accessible-live-region: AccessibleLiveness.polite;
 
             HorizontalLayout {
                 padding-left: 12px;
@@ -654,13 +657,16 @@ export component MachineTab inherits VerticalLayout {
                             text: "Testing...";
                             accent: Theme.accent-sky;
                             bg: Theme.accent-sky-soft;
+                            live-region: AccessibleLiveness.polite;
                         }
                     }
-                    Text {
+                    LiveStatusText {
                         text: "Measuring TCP round-trip latency across \{AppState.provider-short} regions...";
-                        color: Theme.text-muted;
+                        text-color: Theme.text-muted;
                         font-size: Theme.font-xs;
+                        wrap: no-wrap;
                         vertical-alignment: center;
+                        live-region: AccessibleLiveness.polite;
                     }
                 }
 
@@ -675,6 +681,7 @@ export component MachineTab inherits VerticalLayout {
                             text: AppState.fastest-region-label;
                             accent: Theme.accent-green;
                             bg: Theme.accent-green-soft;
+                            live-region: AccessibleLiveness.polite;
                         }
                     }
 
@@ -688,6 +695,7 @@ export component MachineTab inherits VerticalLayout {
                             bg: AppState.selected-region-latency-tier == "good" ? Theme.accent-green-soft
                                 : AppState.selected-region-latency-tier == "warn" ? Theme.accent-amber-soft
                                 : Theme.accent-red-soft;
+                            live-region: AccessibleLiveness.polite;
                         }
                     }
                 }

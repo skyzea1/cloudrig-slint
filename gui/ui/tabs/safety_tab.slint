@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, TargetBadge, ActionButton, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, TargetBadge, ActionButton, LiveStatusText, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -94,51 +94,61 @@ export component SafetyTab inherits VerticalLayout {
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
             }
-            HorizontalLayout {
-                spacing: Theme.space-md;
+            VerticalLayout {
+                spacing: 0px;
                 alignment: start;
 
-                LabeledLineEdit {
-                    label: "Idle Auto-Stop (minutes):";
-                    accessible-name-override: "Idle Auto-Stop (minutes)";
-                    hint: "Minutes of inactivity before the in-VM watchdog automatically stops the VM.";
-                    show-hint: false;
-                    label-font-weight: 400;
-                    row-spacing: Theme.space-sm;
-                    input-width: 84px;
-                    text <=> AppState.game-idle-min;
-                    edited => {
-                        AppState.safety-dirty = true;
-                        AppLogic.validate-safety-fields();
+                HorizontalLayout {
+                    spacing: Theme.space-md;
+                    alignment: start;
+
+                    LabeledLineEdit {
+                        label: "Idle Auto-Stop (minutes):";
+                        accessible-name-override: "Idle Auto-Stop (minutes)";
+                        hint: "Minutes of inactivity before the in-VM watchdog automatically stops the VM.";
+                        show-hint: false;
+                        label-font-weight: 400;
+                        row-spacing: Theme.space-sm;
+                        input-width: 84px;
+                        text <=> AppState.game-idle-min;
+                        edited => {
+                            AppState.safety-dirty = true;
+                            AppLogic.validate-safety-fields();
+                        }
+                    }
+
+                    LabeledLineEdit {
+                        label: "Max Session Cap (hours):";
+                        accessible-name-override: "Max Session Cap (hours)";
+                        hint: "Maximum continuous session duration in hours before automatic shutdown.";
+                        show-hint: false;
+                        label-font-weight: 400;
+                        row-spacing: Theme.space-sm;
+                        input-width: 84px;
+                        text <=> AppState.game-max-session-hours;
+                        edited => {
+                            AppState.safety-dirty = true;
+                            AppLogic.validate-safety-fields();
+                        }
                     }
                 }
 
-                LabeledLineEdit {
-                    label: "Max Session Cap (hours):";
-                    accessible-name-override: "Max Session Cap (hours)";
-                    hint: "Maximum continuous session duration in hours before automatic shutdown.";
-                    show-hint: false;
-                    label-font-weight: 400;
-                    row-spacing: Theme.space-sm;
-                    input-width: 84px;
-                    text <=> AppState.game-max-session-hours;
-                    edited => {
-                        AppState.safety-dirty = true;
-                        AppLogic.validate-safety-fields();
-                    }
+                LiveStatusText {
+                    text: AppState.safety-idle-error;
+                    text-color: Theme.accent-red;
+                    font-size: Theme.font-xs;
+                    live-region: AccessibleLiveness.assertive;
+                    collapse-when-empty: true;
+                    top-gap: 8px;
                 }
-            }
-            if AppState.safety-idle-error != "" : Text {
-                text: AppState.safety-idle-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-            if AppState.safety-max-session-error != "" : Text {
-                text: AppState.safety-max-session-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
+                LiveStatusText {
+                    text: AppState.safety-max-session-error;
+                    text-color: Theme.accent-red;
+                    font-size: Theme.font-xs;
+                    live-region: AccessibleLiveness.assertive;
+                    collapse-when-empty: true;
+                    top-gap: 8px;
+                }
             }
 
             // Inline Layer 2 VM Watchdog Sync Status Strip
@@ -442,6 +452,8 @@ export component SafetyTab inherits VerticalLayout {
                 border-width: 1px;
                 border-radius: Theme.radius-sm;
                 vertical-stretch: 0;
+                accessible-role: region;
+                accessible-label: "Schedule preview";
 
                 HorizontalLayout {
                     padding-left: 12px;
@@ -449,34 +461,44 @@ export component SafetyTab inherits VerticalLayout {
                     padding-top: 8px;
                     padding-bottom: 8px;
 
-                    Text {
+                    LiveStatusText {
                         text: AppState.schedule-preview;
-                        color: Theme.accent-sky;
+                        text-color: Theme.accent-sky;
                         font-size: Theme.font-xs;
                         font-weight: 600;
-                        wrap: word-wrap;
                         horizontal-stretch: 1;
+                        live-region: AccessibleLiveness.polite;
                     }
                 }
             }
 
-            CheckBox {
-                height: 26px;
-                text: "Use custom cron schedule (advanced)";
-                checked <=> AppState.use-custom-cron;
-                toggled => { AppLogic.toggle-custom-cron(self.checked); }
-            }
-            if AppState.safety-cron-error != "" : Text {
-                text: AppState.safety-cron-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-            if AppState.safety-timezone-error != "" : Text {
-                text: AppState.safety-timezone-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
+            VerticalLayout {
+                spacing: 0px;
+                alignment: start;
+
+                CheckBox {
+                    height: 26px;
+                    text: "Use custom cron schedule (advanced)";
+                    checked <=> AppState.use-custom-cron;
+                    toggled => { AppLogic.toggle-custom-cron(self.checked); }
+                }
+
+                LiveStatusText {
+                    text: AppState.safety-cron-error;
+                    text-color: Theme.accent-red;
+                    font-size: Theme.font-xs;
+                    live-region: AccessibleLiveness.assertive;
+                    collapse-when-empty: true;
+                    top-gap: 10px;
+                }
+                LiveStatusText {
+                    text: AppState.safety-timezone-error;
+                    text-color: Theme.accent-red;
+                    font-size: Theme.font-xs;
+                    live-region: AccessibleLiveness.assertive;
+                    collapse-when-empty: true;
+                    top-gap: 10px;
+                }
             }
         }
 
@@ -599,6 +621,7 @@ export component SafetyTab inherits VerticalLayout {
                     text: AppState.quota-all-ok ? "ALL OK" : "ACTION NEEDED";
                     accent: AppState.quota-all-ok ? Theme.accent-green : Theme.accent-red;
                     bg: AppState.quota-all-ok ? Theme.accent-green-soft : Theme.accent-red-soft;
+                    live-region: AccessibleLiveness.polite;
                 }
             }
 
@@ -631,17 +654,18 @@ export component SafetyTab inherits VerticalLayout {
         if AppState.has-quota-report : VerticalLayout {
             spacing: Theme.space-sm;
 
-            for w in AppState.quota-warnings : Text {
+            for w in AppState.quota-warnings : LiveStatusText {
                 text: "Warning: \{w}";
-                color: Theme.accent-amber;
+                text-color: Theme.accent-amber;
                 font-size: Theme.font-sm;
-                wrap: word-wrap;
+                live-region: AccessibleLiveness.polite;
             }
 
-            if AppState.quota-rows.length == 0 : Text {
+            if AppState.quota-rows.length == 0 : LiveStatusText {
                 text: "No quota metrics returned.";
-                color: Theme.text-muted;
+                text-color: Theme.text-muted;
                 font-size: Theme.font-sm;
+                live-region: AccessibleLiveness.polite;
             }
 
             if AppState.quota-rows.length > 0 : DataTable {

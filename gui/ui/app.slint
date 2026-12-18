@@ -692,6 +692,8 @@ export component AppWindow inherits Window {
                 CalloutBanner {
                     message: AppState.error-hint;
                     code-label: AppState.error-hint-code;
+                live-region: AppState.error-hint-severity == "warning" ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+                accessible-prefix: AppState.error-hint-severity == "warning" ? "Warning" : "Error";
                     secondary-action-label: AppState.error-hint-secondary-label;
                     primary-action-label: AppState.error-hint-primary-label;
                     action-label: "Dismiss";
