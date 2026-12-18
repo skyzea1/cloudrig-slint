@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, TargetBadge, ActionButton, LiveStatusText, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, SaveStateBadge, TargetBadge, ActionButton, LiveStatusText, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -21,11 +21,10 @@ export component SafetyTab inherits VerticalLayout {
             }
 
             HorizontalLayout {
-                spacing: 6px;
-                if AppState.safety-dirty : StatusPill {
-                    text: "● Unsaved";
-                    accent: Theme.accent-amber;
-                    bg: Theme.accent-amber-soft;
+                spacing: Theme.space-sm;
+                SaveStateBadge {
+                    dirty: AppState.safety-dirty;
+                    saved: AppState.watchdog-sync-state == "" && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all");
                 }
                 if !AppState.safety-dirty && AppState.watchdog-sync-state == "syncing" : StatusPill {
                     text: "Syncing...";
@@ -47,17 +46,12 @@ export component SafetyTab inherits VerticalLayout {
                     accent: Theme.accent-sky;
                     bg: Theme.accent-sky-soft;
                 }
-                if !AppState.safety-dirty && AppState.watchdog-sync-state == "" && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all") : StatusPill {
-                    text: "✓ Saved";
-                    accent: Theme.accent-green;
-                    bg: Theme.accent-green-soft;
-                }
             }
         }
 
         // Layer 1
         VerticalLayout {
-            spacing: 4px;
+            spacing: Theme.space-xs;
             alignment: start;
 
             CheckBox {
@@ -79,7 +73,7 @@ export component SafetyTab inherits VerticalLayout {
 
         // Layer 2
         VerticalLayout {
-            spacing: 8px;
+            spacing: Theme.space-sm;
             alignment: start;
 
             Text {
@@ -145,15 +139,15 @@ export component SafetyTab inherits VerticalLayout {
                 vertical-stretch: 0;
 
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    padding-top: 8px;
-                    padding-bottom: 8px;
+                    padding-left: Theme.space-md;
+                    padding-right: Theme.space-md;
+                    padding-top: Theme.space-sm;
+                    padding-bottom: Theme.space-sm;
                     spacing: Theme.space-md;
                     alignment: space-between;
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         alignment: center;
 
@@ -201,7 +195,7 @@ export component SafetyTab inherits VerticalLayout {
 
         // Layer 3 (GCP & AWS Cloud-Side Daily Forced Stop)
         VerticalLayout {
-            spacing: 10px;
+            spacing: Theme.space-sm;
             alignment: start;
 
             HorizontalLayout {
@@ -231,7 +225,7 @@ export component SafetyTab inherits VerticalLayout {
             }
 
             if !AppState.use-custom-cron : VerticalLayout {
-                spacing: 8px;
+                spacing: Theme.space-sm;
 
                 HorizontalLayout {
                     spacing: Theme.space-md;
@@ -342,7 +336,7 @@ export component SafetyTab inherits VerticalLayout {
             }
 
             if AppState.use-custom-cron : VerticalLayout {
-                spacing: 6px;
+                spacing: Theme.space-sm;
 
                 HorizontalLayout {
                     spacing: Theme.space-md;
@@ -441,10 +435,10 @@ export component SafetyTab inherits VerticalLayout {
                 accessible-label: "Schedule preview";
 
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    padding-top: 8px;
-                    padding-bottom: 8px;
+                    padding-left: Theme.space-md;
+                    padding-right: Theme.space-md;
+                    padding-top: Theme.space-sm;
+                    padding-bottom: Theme.space-sm;
 
                     LiveStatusText {
                         text: AppState.schedule-preview;
@@ -659,8 +653,8 @@ export component SafetyTab inherits VerticalLayout {
                 row-count: AppState.quota-rows.length;
 
                 HorizontalLayout {
-                    padding: 6px;
-                    spacing: 8px;
+                    padding: Theme.space-sm;
+                    spacing: Theme.space-sm;
                     Text { text: "Quota / Metric"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 2; accessible-role: none; }
                     Text { text: "Scope / Code"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; accessible-role: none; }
                     Text { text: "Limit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 60px; accessible-role: none; }
@@ -671,7 +665,7 @@ export component SafetyTab inherits VerticalLayout {
 
                 for q[idx] in AppState.quota-rows : DataTableRow {
                     row-index: idx;
-                    row-padding: 6px;
+                    row-padding: Theme.space-sm;
                     row-label: "Quota / Metric: \{q.label}, Scope / Code: \{q.scope}";
                     row-description: q.note != ""
                         ? "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}, Note: \{q.note}"
@@ -830,7 +824,7 @@ export component SafetyTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             HorizontalLayout {
-                padding: 8px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-sm;
                 alignment: space-between;
 
@@ -845,7 +839,7 @@ export component SafetyTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: item.name;

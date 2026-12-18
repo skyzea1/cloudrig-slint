@@ -41,7 +41,7 @@ export component Card inherits Rectangle {
         alignment: start;
 
         if root.heading != "" : VerticalLayout {
-            spacing: 2px;
+            spacing: Theme.space-xs;
             SectionHeading {
                 text: root.heading;
                 level: root.heading-level;
@@ -75,8 +75,8 @@ export component DataTable inherits Rectangle {
     accessible-item-count: root.row-count;
 
     VerticalLayout {
-        padding: 8px;
-        spacing: 4px;
+        padding: Theme.space-sm;
+        spacing: Theme.space-xs;
         @children
     }
 }
@@ -85,8 +85,8 @@ export component DataTableRow inherits Rectangle {
     in property <int> row-index: 0;
     in property <bool> selected: false;
     in property <bool> selectable: false;
-    in property <length> row-padding: 6px;
-    in property <length> row-spacing: 8px;
+    in property <length> row-padding: Theme.space-sm;
+    in property <length> row-spacing: Theme.space-sm;
     in property <string> row-label;
     in property <string> row-description: "";
 
@@ -125,10 +125,10 @@ export component StatusPill inherits Rectangle {
     border-radius: Theme.radius-pill;
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        padding-top: 2px;
-        padding-bottom: 2px;
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        padding-top: Theme.space-xs;
+        padding-bottom: Theme.space-xs;
         alignment: center;
 
         Text {
@@ -139,6 +139,24 @@ export component StatusPill inherits Rectangle {
             vertical-alignment: center;
             accessible-live-region: root.live-region;
         }
+    }
+}
+
+export component SaveStateBadge inherits HorizontalLayout {
+    in property <bool> dirty: false;
+    in property <bool> saved: false;
+
+    spacing: Theme.space-sm;
+
+    if root.dirty : StatusPill {
+        text: "● Unsaved";
+        accent: Theme.accent-amber;
+        bg: Theme.accent-amber-soft;
+    }
+    if !root.dirty && root.saved : StatusPill {
+        text: "✓ Saved";
+        accent: Theme.accent-green;
+        bg: Theme.accent-green-soft;
     }
 }
 
@@ -154,10 +172,10 @@ export component TargetBadge inherits Rectangle {
     border-radius: Theme.radius-sm;
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
-        padding-top: 2px;
-        padding-bottom: 2px;
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        padding-top: Theme.space-xs;
+        padding-bottom: Theme.space-xs;
         alignment: center;
 
         Text {
@@ -190,7 +208,7 @@ component FocusRing inherits Rectangle {
         y: 2px;
         width: parent.width - 4px;
         height: parent.height - 4px;
-        border-radius: max(0px, root.radius - 2px);
+        border-radius: max(0px, root.radius - root.border-width);
         border-width: 1px;
         border-color: Theme.focus-ring-inner;
         background: transparent;
@@ -241,8 +259,8 @@ export component ActionButton inherits Rectangle {
         : Theme.bg-card-alt;
 
     property <color> hover-bg:
-        root.variant == "success" ? #4ADE80
-        : root.variant == "primary" ? #7DD3FC
+        root.variant == "success" ? Theme.accent-green-hover
+        : root.variant == "primary" ? Theme.accent-sky-hover
         : root.variant == "warning" ? Theme.accent-amber-soft.brighter(0.2)
         : root.variant == "danger" ? Theme.danger-hover-bg
         : root.variant == "outline" ? Theme.accent-sky-soft
@@ -303,11 +321,11 @@ export component ActionButton inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: root.compact ? 11px : 14px;
-        padding-right: root.compact ? 11px : 14px;
-        padding-top: root.compact ? 4px : 6px;
-        padding-bottom: root.compact ? 4px : 6px;
-        spacing: 6px;
+        padding-left: root.compact ? Theme.space-md : Theme.space-lg;
+        padding-right: root.compact ? Theme.space-md : Theme.space-lg;
+        padding-top: root.compact ? Theme.space-xs : Theme.space-sm;
+        padding-bottom: root.compact ? Theme.space-xs : Theme.space-sm;
+        spacing: Theme.space-xs;
         alignment: center;
 
         if root.loading : Text {
@@ -389,10 +407,10 @@ export component SegmentedOption inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        padding-top: 4px;
-        padding-bottom: 4px;
+        padding-left: Theme.space-md;
+        padding-right: Theme.space-md;
+        padding-top: Theme.space-xs;
+        padding-bottom: Theme.space-xs;
         alignment: center;
 
         Text {
@@ -403,6 +421,23 @@ export component SegmentedOption inherits Rectangle {
             font-weight: root.active ? 700 : 500;
             vertical-alignment: center;
         }
+    }
+}
+
+export component SegmentedBar inherits Rectangle {
+    in property <color> surface: Theme.bg-input;
+
+    height: 38px;
+    vertical-stretch: 0;
+    background: root.surface;
+    border-color: Theme.border-subtle;
+    border-width: 1px;
+    border-radius: Theme.radius-sm;
+
+    HorizontalLayout {
+        padding: Theme.space-xs;
+        spacing: Theme.space-xs;
+        @children
     }
 }
 
@@ -459,15 +494,15 @@ export component NavItem inherits Rectangle {
 
     HorizontalLayout {
         padding-left: 0px;
-        padding-right: 12px;
-        spacing: 10px;
+        padding-right: Theme.space-md;
+        spacing: Theme.space-sm;
 
         // Active accent bar on the left edge
         Rectangle {
             width: 3px;
             height: 20px;
             y: 9px;
-            border-radius: 2px;
+            border-radius: Theme.radius-xs;
             background: root.active ? Theme.accent-sky : transparent;
         }
 
@@ -485,7 +520,7 @@ export component NavItem inherits Rectangle {
             min-width: 18px;
             height: 18px;
             y: 10px;
-            border-radius: 9px;
+            border-radius: Theme.radius-pill;
             background: Theme.accent-amber-soft;
             border-color: Theme.accent-amber;
             border-width: 1px;
@@ -532,8 +567,8 @@ export component MetricTile inherits Rectangle {
     vertical-stretch: 0;
 
     VerticalLayout {
-        padding: 12px;
-        spacing: 4px;
+        padding: Theme.space-md;
+        spacing: Theme.space-xs;
         alignment: start;
 
         Text {
@@ -593,15 +628,15 @@ export component CalloutBanner inherits Rectangle {
     accessible-live-region: root.live-region;
 
     HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 16px;
-        padding-top: 12px;
-        padding-bottom: 12px;
-        spacing: 14px;
+        padding-left: Theme.space-lg;
+        padding-right: Theme.space-lg;
+        padding-top: Theme.space-sm;
+        padding-bottom: Theme.space-sm;
+        spacing: Theme.space-md;
         alignment: space-between;
 
         HorizontalLayout {
-            spacing: 12px;
+            spacing: Theme.space-sm;
             horizontal-stretch: 1;
             alignment: start;
 
@@ -609,7 +644,7 @@ export component CalloutBanner inherits Rectangle {
                 accessible-role: none;
                 width: 24px;
                 height: 24px;
-                border-radius: 12px;
+                border-radius: Theme.radius-pill;
                 border-width: 1.5px;
                 border-color: root.accent;
                 background: transparent;
@@ -654,7 +689,7 @@ export component CalloutBanner inherits Rectangle {
         }
 
         if root.secondary-action-label != "" || root.primary-action-label != "" || root.action-label != "" : HorizontalLayout {
-            spacing: 8px;
+            spacing: Theme.space-sm;
             alignment: end;
 
             if root.secondary-action-label != "" : ActionButton {
@@ -747,7 +782,7 @@ component FieldLabelBlock inherits VerticalLayout {
     in property <color> label-trailing-color: Theme.text-muted;
     in property <bool> stacked: false;
 
-    spacing: 2px;
+    spacing: Theme.space-xs;
     alignment: root.stacked ? start : center;
 
     HorizontalLayout {
@@ -798,7 +833,7 @@ component FormFieldLayout inherits VerticalLayout {
             ? root.accessible-name-override
             : (root.required ? "\{root.label} (required)" : root.label);
 
-    spacing: root.stacked ? 4px : 0px;
+    spacing: root.stacked ? Theme.space-xs : 0px;
     alignment: start;
     vertical-stretch: 0;
     horizontal-stretch: root.input-width > 0px ? 0 : 1;
@@ -1065,7 +1100,7 @@ export component ProgressBar inherits Rectangle {
     in property <color> fill-color: Theme.accent-sky;
 
     height: 8px;
-    border-radius: 4px;
+    border-radius: Theme.radius-xs;
     background: Theme.bg-input;
     clip: true;
 

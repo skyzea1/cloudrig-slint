@@ -225,7 +225,7 @@ export component SpendingTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             HorizontalLayout {
-                padding: 10px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-sm;
                 alignment: space-between;
 
@@ -240,7 +240,7 @@ export component SpendingTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: "\{vm.name}  (\{vm.machine-type})";
@@ -305,11 +305,11 @@ export component SpendingTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
+                padding: Theme.space-md;
+                spacing: Theme.space-sm;
 
                 VerticalLayout {
-                    spacing: 2px;
+                    spacing: Theme.space-xs;
                     Text {
                         text: "Selected VM Cost Estimate — \{AppState.selected-vm-name}";
                         color: Theme.text-primary;
@@ -604,7 +604,7 @@ export component SpendingTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             HorizontalLayout {
-                padding: 10px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-sm;
                 alignment: space-between;
 
@@ -619,7 +619,7 @@ export component SpendingTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
 
                         Text {
@@ -678,7 +678,7 @@ export component SpendingTab inherits VerticalLayout {
         }
 
         if AppState.snapshot-rows.length > 0 : VerticalLayout {
-            spacing: 6px;
+            spacing: Theme.space-xs;
             Text {
                 text: AppState.provider-index == 0 ? "GCP Snapshots" : "AWS EBS Snapshots";
                 color: Theme.text-primary;
@@ -693,7 +693,7 @@ export component SpendingTab inherits VerticalLayout {
                 vertical-stretch: 0;
 
                 HorizontalLayout {
-                    padding: 10px;
+                    padding: Theme.space-sm;
                     spacing: Theme.space-sm;
                     alignment: space-between;
 
@@ -708,7 +708,7 @@ export component SpendingTab inherits VerticalLayout {
                         }
 
                         VerticalLayout {
-                            spacing: 2px;
+                            spacing: Theme.space-xs;
                             horizontal-stretch: 1;
 
                             Text {

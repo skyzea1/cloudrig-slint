@@ -126,7 +126,7 @@ export component SetupTab inherits VerticalLayout {
         }
 
         if AppState.dep-installing : VerticalLayout {
-            spacing: 6px;
+            spacing: Theme.space-sm;
             accessible-role: region;
             accessible-label: "Dependency installation status";
 
@@ -165,7 +165,7 @@ export component SetupTab inherits VerticalLayout {
 
             ProgressBar {
                 height: 8px;
-                border-radius: 4px;
+                border-radius: Theme.radius-xs;
                 border-color: Theme.border-subtle;
                 border-width: 1px;
                 progress: AppState.dep-install-progress;
@@ -180,8 +180,8 @@ export component SetupTab inherits VerticalLayout {
             row-count: AppState.dep-rows.length;
 
             HorizontalLayout {
-                padding: 6px;
-                spacing: 8px;
+                padding: Theme.space-sm;
+                spacing: Theme.space-sm;
                 Text { text: "Tool"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
                 Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
                 Text { text: "Location / Notes"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
@@ -269,7 +269,7 @@ export component SetupTab inherits VerticalLayout {
             }
 
             HorizontalLayout {
-                spacing: 6px;
+                spacing: Theme.space-sm;
                 if AppState.provider-index == 0 && AppState.gcp-dirty : StatusPill {
                     text: "● Unsaved";
                     accent: Theme.accent-amber;

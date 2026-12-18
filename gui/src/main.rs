@@ -49,6 +49,9 @@ fn main() -> Result<(), slint::PlatformError> {
 }
 
 #[cfg(test)]
+mod design_system_tests;
+
+#[cfg(test)]
 mod a11y_tests {
     use super::*;
     use slint::platform::{Key, WindowEvent};

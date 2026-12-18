@@ -39,21 +39,21 @@ component BootstrapStageItem inherits Rectangle {
     accessible-description: root.stage.state-label;
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        padding-top: 6px;
-        padding-bottom: 6px;
-        spacing: 8px;
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        padding-top: Theme.space-xs;
+        padding-bottom: Theme.space-xs;
+        spacing: Theme.space-sm;
         alignment: space-between;
 
         HorizontalLayout {
-            spacing: 8px;
+            spacing: Theme.space-sm;
             alignment: start;
 
             Rectangle {
                 width: 18px;
                 height: 18px;
-                border-radius: 9px;
+                border-radius: Theme.radius-pill;
                 border-width: 1px;
                 border-color: root.badge-color;
                 background: transparent;
@@ -71,7 +71,7 @@ component BootstrapStageItem inherits Rectangle {
 
             Text {
                 text: "\{root.stage.index}. \{root.stage.name}";
-                color: root.is-failed ? #FFDAD6
+                color: root.is-failed ? Theme.text-on-danger
                     : (root.is-ok || root.is-running || root.is-warn) ? Theme.text-primary
                     : Theme.text-muted;
                 font-size: Theme.font-sm;
@@ -85,7 +85,7 @@ component BootstrapStageItem inherits Rectangle {
             text: root.stage.state-label;
             color: root.badge-color;
             font-size: Theme.font-xs;
-            font-family: "Consolas";
+            font-family: Theme.font-mono;
             font-weight: 600;
             vertical-alignment: center;
             horizontal-stretch: 0;
@@ -118,7 +118,7 @@ export component HomeTab inherits VerticalLayout {
         action-ghost: true;
         show-alert-icon: true;
         accent: Theme.accent-red;
-        text-color: #FFDAD6;
+        text-color: Theme.text-on-danger;
         bg: Theme.accent-red-soft;
         live-region: AccessibleLiveness.assertive;
         accessible-prefix: "Error";
@@ -137,7 +137,7 @@ export component HomeTab inherits VerticalLayout {
         action-ghost: true;
         show-alert-icon: true;
         accent: AppState.session-warning-level >= 2 ? Theme.accent-red : Theme.accent-amber;
-        text-color: AppState.session-warning-level >= 2 ? #FFDAD6 : Theme.accent-amber;
+        text-color: AppState.session-warning-level >= 2 ? Theme.text-on-danger : Theme.accent-amber;
         bg: AppState.session-warning-level >= 2 ? Theme.accent-red-soft : Theme.accent-amber-soft;
         action-clicked => { AppLogic.dismiss-session-warning(); }
     }
@@ -168,19 +168,19 @@ export component HomeTab inherits VerticalLayout {
         accessible-live-region: AccessibleLiveness.assertive;
 
         HorizontalLayout {
-            padding: 12px;
-            spacing: 10px;
+            padding: Theme.space-md;
+            spacing: Theme.space-sm;
             alignment: space-between;
 
             HorizontalLayout {
-                spacing: 10px;
+                spacing: Theme.space-sm;
                 horizontal-stretch: 1;
                 alignment: start;
 
                 Rectangle {
                     width: 20px;
                     height: 20px;
-                    border-radius: 10px;
+                    border-radius: Theme.radius-pill;
                     border-width: 1.5px;
                     border-color: Theme.accent-red;
                     background: transparent;
@@ -198,7 +198,7 @@ export component HomeTab inherits VerticalLayout {
 
                 Text {
                     text: "Bootstrap Failed: VM provisioning encountered an error. Review the bootstrap logs below and stop the VM to halt GPU charges.";
-                    color: #FFDAD6;
+                    color: Theme.text-on-danger;
                     font-size: Theme.font-sm;
                     font-weight: 600;
                     wrap: word-wrap;
@@ -209,7 +209,7 @@ export component HomeTab inherits VerticalLayout {
             }
 
             HorizontalLayout {
-                spacing: 6px;
+                spacing: Theme.space-xs;
                 alignment: end;
 
                 ActionButton {
@@ -257,10 +257,10 @@ export component HomeTab inherits VerticalLayout {
                     border-radius: Theme.radius-sm;
 
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        padding-top: 2px;
-                        padding-bottom: 2px;
+                        padding-left: Theme.space-sm;
+                        padding-right: Theme.space-sm;
+                        padding-top: Theme.space-xs;
+                        padding-bottom: Theme.space-xs;
                         alignment: center;
 
                         Text {
@@ -449,7 +449,7 @@ export component HomeTab inherits VerticalLayout {
                 // Step 1: VM Started
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
@@ -465,7 +465,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: "VM Started";
@@ -487,7 +487,7 @@ export component HomeTab inherits VerticalLayout {
                 // Step 2: IP Assigned
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
@@ -503,7 +503,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: AppState.boot-step-2-title;
@@ -525,7 +525,7 @@ export component HomeTab inherits VerticalLayout {
                 // Step 3: Tailscale Online
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
@@ -541,7 +541,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: "Tailscale Online";
@@ -563,7 +563,7 @@ export component HomeTab inherits VerticalLayout {
                 // Step 4: Sunshine Ready (47989)
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
@@ -579,7 +579,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: AppState.boot-step-4-title;
@@ -609,8 +609,8 @@ export component HomeTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
+                padding: Theme.space-md;
+                spacing: Theme.space-sm;
 
                 HorizontalLayout {
                     alignment: space-between;
@@ -636,19 +636,19 @@ export component HomeTab inherits VerticalLayout {
                     spacing: Theme.space-lg;
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text { text: "OS"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
                         Text { text: AppState.spec-os-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
                     }
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text { text: "Storage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
                         Text { text: AppState.spec-storage-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
                     }
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text { text: "Stream"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
                         Text { text: AppState.spec-stream-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
@@ -691,7 +691,7 @@ export component HomeTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             VerticalLayout {
-                padding: 10px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-sm;
 
                 Text {
@@ -782,7 +782,7 @@ export component HomeTab inherits VerticalLayout {
                     }
                 }
                 if !AppState.boot-wait-active : VerticalLayout {
-                    spacing: 4px;
+                    spacing: Theme.space-xs;
                     alignment: start;
 
                     ActionButton {
@@ -921,11 +921,11 @@ export component HomeTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             HorizontalLayout {
-                padding: 10px;
+                padding: Theme.space-sm;
                 spacing: Theme.space-lg;
 
                 HorizontalLayout {
-                    spacing: 6px;
+                    spacing: Theme.space-xs;
                     horizontal-stretch: 1;
                     alignment: start;
 
@@ -951,7 +951,7 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 HorizontalLayout {
-                    spacing: 6px;
+                    spacing: Theme.space-xs;
                     horizontal-stretch: 1;
                     alignment: start;
 
@@ -1099,8 +1099,8 @@ export component HomeTab inherits VerticalLayout {
                     border-radius: Theme.radius-sm;
 
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
+                        padding-left: Theme.space-sm;
+                        padding-right: Theme.space-sm;
                         alignment: center;
 
                         Text {
@@ -1144,8 +1144,8 @@ export component HomeTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             VerticalLayout {
-                padding: 10px;
-                spacing: 4px;
+                padding: Theme.space-sm;
+                spacing: Theme.space-xs;
 
                 Text {
                     text: "How to pair Moonlight:";
@@ -1226,13 +1226,13 @@ export component HomeTab inherits VerticalLayout {
 
             HorizontalLayout {
                 padding: Theme.space-md;
-                spacing: 10px;
+                spacing: Theme.space-sm;
                 alignment: start;
 
                 Rectangle {
                     width: 22px;
                     height: 22px;
-                    border-radius: 11px;
+                    border-radius: Theme.radius-pill;
                     border-width: 1.5px;
                     border-color: Theme.accent-red;
                     background: transparent;
@@ -1249,7 +1249,7 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 VerticalLayout {
-                    spacing: 4px;
+                    spacing: Theme.space-xs;
                     horizontal-stretch: 1;
 
                     Text {
@@ -1262,7 +1262,7 @@ export component HomeTab inherits VerticalLayout {
 
                     if AppState.bootstrap-failure-reason != "" : Text {
                         text: AppState.bootstrap-failure-reason;
-                        color: #FFDAD6;
+                        color: Theme.text-on-danger;
                         font-size: Theme.font-sm;
                         wrap: word-wrap;
                     }
@@ -1295,7 +1295,7 @@ export component HomeTab inherits VerticalLayout {
 
                 VerticalLayout {
                     horizontal-stretch: 1;
-                    spacing: 4px;
+                    spacing: Theme.space-xs;
                     for stage in AppState.bootstrap-stages-left : BootstrapStageItem {
                         stage: stage;
                     }
@@ -1303,7 +1303,7 @@ export component HomeTab inherits VerticalLayout {
 
                 if AppState.bootstrap-stages-right.length > 0 : VerticalLayout {
                     horizontal-stretch: 1;
-                    spacing: 4px;
+                    spacing: Theme.space-xs;
                     for stage in AppState.bootstrap-stages-right : BootstrapStageItem {
                         stage: stage;
                     }
@@ -1344,8 +1344,8 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
+                    padding-left: Theme.space-md;
+                    padding-right: Theme.space-md;
                     alignment: space-between;
 
                     Text {
@@ -1386,13 +1386,13 @@ export component HomeTab inherits VerticalLayout {
                 accessible-live-region: AccessibleLiveness.polite;
 
                 VerticalLayout {
-                    padding: 10px;
-                    spacing: 4px;
+                    padding: Theme.space-sm;
+                    spacing: Theme.space-xs;
                     for line in AppState.bootstrap-lines : Text {
                         text: line;
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
-                        font-family: "Consolas";
+                        font-family: Theme.font-mono;
                         wrap: word-wrap;
                         accessible-live-region: AccessibleLiveness.polite;
                     }
