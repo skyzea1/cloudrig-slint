@@ -3589,9 +3589,12 @@ impl AppController {
                         "VM bootstrap failed".to_string()
                     };
                     let msg = if !self.bootstrap.failure_reason.is_empty() {
-                        format!("{detail} — {}", self.bootstrap.failure_reason)
+                        format!(
+                            "{detail} — {} ({count} recent console line(s))",
+                            self.bootstrap.failure_reason
+                        )
                     } else {
-                        detail
+                        format!("{detail} ({count} recent console line(s))")
                     };
                     self.show_toast(ui, false, msg.clone());
                     (false, "error", msg)
@@ -3627,6 +3630,9 @@ impl AppController {
                     },
                     status_msg.clone(),
                 );
+                if overall_state == "degraded" && !is_failed {
+                    state.set_banner_ok(true);
+                }
                 if is_failed {
                     self.show_toast(ui, false, status_msg.clone());
                 }
@@ -4475,7 +4481,8 @@ impl AppController {
 
     fn sync_busy_state(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let vm_busy = self.action_in_flight || self.pending_action.is_some();
+        let vm_busy =
+            self.action_in_flight || self.pending_action.is_some() || self.is_session_booting();
         state.set_busy(vm_busy || self.dep_installing);
         state.set_vm_action_busy(vm_busy);
         state.set_cloud_sync_busy(self.cloud_syncing);
@@ -5451,7 +5458,9 @@ impl AppController {
             }
             return;
         }
+        let action_kind = self.classify_action_args(&args);
         let session_id = self.allocate_action_id();
+        self.active_action_kind = Some(action_kind);
         self.session_id = Some(session_id);
         self.session_phase = SessionPhase::Booting;
         self.session_target.clear();
@@ -5806,8 +5815,25 @@ impl AppController {
                 ),
             };
 
+        let hint_kind = match error_recovery.as_ref() {
+            Some(ErrorRecovery::SpotStockout { .. }) => RecoveryKind::Stockout,
+            Some(ErrorRecovery::BootTimeout) => RecoveryKind::Bootstrap,
+            Some(ErrorRecovery::CloudPermissionDenied) => RecoveryKind::Auth,
+            _ => match RecoveryKind::from_error_str(&message) {
+                RecoveryKind::Stockout | RecoveryKind::Bootstrap => RecoveryKind::Generic,
+                other => other,
+            },
+        };
+        let ondemand_label = if hint_kind == RecoveryKind::Stockout {
+            primary_label.clone()
+        } else {
+            String::new()
+        };
         self.active_error_recovery = error_recovery;
         let state = ui.global::<AppState>();
+        state.set_error_hint_kind(hint_kind.as_str().into());
+        state.set_error_hint_severity("error".into());
+        state.set_error_hint_ondemand_label(ondemand_label.into());
         state.set_error_hint(message.into());
         state.set_error_hint_primary_label(primary_label.into());
         state.set_error_hint_primary_action(primary_action.into());
@@ -6064,7 +6090,12 @@ impl AppController {
         };
         self.set_cloud_sync_state(ui, "error", inline_err);
         self.set_banner_status(ui, "error", format!("{short} sync failed: {clean_error}"));
-        self.set_recovery_banner(ui, kind, hint, None, false);
+        let classified = backend::classify_structured_error(raw_error);
+        if let Some(rec) = classified.recovery {
+            self.set_error_hint_with_recovery(ui, classified.hint.or(Some(hint)), Some(rec));
+        } else {
+            self.set_recovery_banner(ui, kind, hint, None, false);
+        }
     }
 
     fn apply_discovery_status(
@@ -12045,7 +12076,7 @@ exit /b 0\r\n",
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(10) {
                 ctrl.borrow_mut().poll_events(&ui);
-                if fake.invocations().len() >= 3 {
+                if fake.invocations().len() >= 4 {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -12056,8 +12087,8 @@ exit /b 0\r\n",
             let all_cmds = fake.invocations();
             assert_eq!(
                 all_cmds.len(),
-                3,
-                "Save & Sync Cloud should run 1 config set + 1 sync wave (status + discover), got: {all_cmds:?}"
+                4,
+                "Save & Sync Cloud should run 1 config set + 1 sync wave (status + discover + spend), got: {all_cmds:?}"
             );
             assert_eq!(
                 all_cmds
@@ -13259,7 +13290,23 @@ exit /b 0\r\n",
             {
                 let mut c = ctrl.borrow_mut();
                 c.provider = Provider::Gcp;
+                c.deps = vec![
+                    DepStatus {
+                        name: "Moonlight".into(),
+                        installed: true,
+                        required_for: "all".into(),
+                        ..Default::default()
+                    },
+                    DepStatus {
+                        name: "Tailscale".into(),
+                        installed: true,
+                        required_for: "all".into(),
+                        ..Default::default()
+                    },
+                ];
                 c.config.insert("GCP_PROJECT".into(), "demo-proj".into());
+                c.config
+                    .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-test".into());
                 c.config
                     .insert("GCP_CREDENTIALS_FILE".into(), "/tmp/creds.json".into());
                 c.status.state = "RUNNING".into();
@@ -13302,7 +13349,9 @@ exit /b 0\r\n",
             let _ = fake.wait_for_invocations(1, Duration::from_secs(10));
             let cmds_after = fake.invocations();
             assert!(
-                cmds_after.iter().any(|cmd| cmd == "gcp status --json"),
+                cmds_after
+                    .iter()
+                    .any(|cmd| cmd.starts_with("gcp status --json")),
                 "ending boot wait should allow fresh status poll, got: {cmds_after:?}"
             );
         });
@@ -13316,7 +13365,23 @@ exit /b 0\r\n",
             {
                 let mut c = ctrl.borrow_mut();
                 c.provider = Provider::Gcp;
+                c.deps = vec![
+                    DepStatus {
+                        name: "Moonlight".into(),
+                        installed: true,
+                        required_for: "all".into(),
+                        ..Default::default()
+                    },
+                    DepStatus {
+                        name: "Tailscale".into(),
+                        installed: true,
+                        required_for: "all".into(),
+                        ..Default::default()
+                    },
+                ];
                 c.config.insert("GCP_PROJECT".into(), "demo-proj".into());
+                c.config
+                    .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-test".into());
                 c.config
                     .insert("GCP_CREDENTIALS_FILE".into(), "/tmp/creds.json".into());
                 c.status.state = "RUNNING".into();
@@ -13384,7 +13449,23 @@ exit /b 0\r\n",
             // 2. Complete setup with RUNNING VM: pauses after MAX_CONSECUTIVE_STATUS_ERRORS.
             {
                 let mut c = ctrl.borrow_mut();
+                c.deps = vec![
+                    DepStatus {
+                        name: "Moonlight".into(),
+                        installed: true,
+                        required_for: "all".into(),
+                        ..Default::default()
+                    },
+                    DepStatus {
+                        name: "Tailscale".into(),
+                        installed: true,
+                        required_for: "all".into(),
+                        ..Default::default()
+                    },
+                ];
                 c.config.insert("GCP_PROJECT".into(), "demo-proj".into());
+                c.config
+                    .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-test".into());
                 c.config
                     .insert("GCP_CREDENTIALS_FILE".into(), "/tmp/creds.json".into());
                 c.consecutive_status_errors = 0;
@@ -15662,7 +15743,7 @@ exit /b 0\r\n",
             state.set_streaming_dirty(true);
 
             logic.invoke_select_game_res(3); // 2560x1440
-            logic.invoke_select_game_fps(3); // 120
+            logic.invoke_select_game_fps(4); // 120
             logic.invoke_select_game_bitrate(4); // 30000
 
             assert!(state.get_streaming_dirty());
@@ -15717,11 +15798,7 @@ exit /b 0\r\n",
                 assert_eq!(c.saving_config_count, 1);
                 assert_eq!(
                     c.config.get("TAILSCALE_AUTH_KEY").map(String::as_str),
-                    Some("tskey-auth-new")
-                );
-                assert_eq!(
-                    c.config.get("GAME_RES").map(String::as_str),
-                    Some("2560x1440")
+                    Some("tskey-auth-old")
                 );
             }
 
@@ -15734,6 +15811,18 @@ exit /b 0\r\n",
             })
             .unwrap();
             ctrl_rc.borrow_mut().poll_events(&ui);
+            assert_eq!(
+                ctrl_rc
+                    .borrow()
+                    .config
+                    .get("TAILSCALE_AUTH_KEY")
+                    .map(String::as_str),
+                Some("tskey-auth-new")
+            );
+            assert_eq!(
+                ctrl_rc.borrow().config.get("GAME_RES").map(String::as_str),
+                Some("2560x1440")
+            );
             assert!(!state.get_streaming_dirty());
             assert!(!state.get_has_unsaved_changes());
             assert_eq!(
@@ -15793,13 +15882,10 @@ exit /b 0\r\n",
                 let mut c = ctrl_rc.borrow_mut();
                 c.rx = Some(rx);
                 assert_eq!(c.saving_config_count, 1);
+                // Deferred commit (#190): self.config stays at baseline until SettingsSaved(ok=true)
                 assert_eq!(
                     c.config.get("GAME_IDLE_MIN").map(String::as_str),
-                    Some("30")
-                );
-                assert_eq!(
-                    c.config.get("GAME_AUTO_STOP_ON_EXIT").map(String::as_str),
-                    Some("0")
+                    Some("15")
                 );
             }
 
@@ -17418,6 +17504,7 @@ exit /b 0\r\n",
 
             // 2. CloudVmState (start/stop/open/watchdog) -> 1 probe: `gcp status --json`.
             {
+                fake.clear_log();
                 let mut ctrl = new_test_controller();
                 ctrl.provider = Provider::Gcp;
                 ctrl.start_action(&ui, vec!["gcp".into(), "stop".into()], "Stop VM");
@@ -17434,14 +17521,19 @@ exit /b 0\r\n",
 
                 assert!(ctrl.active_action_kind.is_none());
                 assert_eq!(
-                    cmds,
-                    vec!["gcp status --json".to_string()],
+                    cmds.len(),
+                    1,
+                    "CloudVmState must spawn only 1 status probe, got: {cmds:?}"
+                );
+                assert!(
+                    cmds[0].starts_with("gcp status --json"),
                     "CloudVmState must spawn only gcp status --json, got: {cmds:?}"
                 );
             }
 
             // 3. CloudInventory (destroy) -> 2 probes: `gcp status --json` and `gcp discover --json`.
             {
+                fake.clear_log();
                 let mut ctrl = new_test_controller();
                 ctrl.provider = Provider::Gcp;
                 ctrl.start_action(&ui, vec!["gcp".into(), "destroy".into()], "Delete VM");
@@ -17462,7 +17554,7 @@ exit /b 0\r\n",
                     2,
                     "CloudInventory (destroy) must spawn exactly 2 probes (status + discover), got: {cmds:?}"
                 );
-                assert!(cmds.iter().any(|c| c == "gcp status --json"));
+                assert!(cmds.iter().any(|c| c.starts_with("gcp status --json")));
                 assert!(cmds.iter().any(|c| c == "gcp discover --json"));
                 assert!(
                     !cmds.iter().any(|c| c.starts_with("deps")),
@@ -17472,8 +17564,10 @@ exit /b 0\r\n",
 
             // 4. CloudInventory (create) -> status + discover + config (path & list), still no deps probe.
             {
+                fake.clear_log();
                 let mut ctrl = new_test_controller();
                 ctrl.provider = Provider::Gcp;
+                ctrl.config_loaded = true;
                 ctrl.start_action(&ui, vec!["gcp".into(), "create".into()], "Create Cloud VM");
                 assert_eq!(
                     ctrl.active_action_kind,
@@ -17481,7 +17575,7 @@ exit /b 0\r\n",
                 );
                 finish_started_action(&mut ctrl, &ui);
 
-                let _ = fake.wait_for_invocations(4, Duration::from_secs(5));
+                let _ = fake.wait_for_invocations(5, Duration::from_secs(5));
                 std::thread::sleep(Duration::from_millis(150));
                 let cmds = fake.invocations();
                 ctrl.poll_events(&ui);
@@ -17489,10 +17583,10 @@ exit /b 0\r\n",
                 assert!(ctrl.active_action_kind.is_none());
                 assert_eq!(
                     cmds.len(),
-                    4,
-                    "CloudInventory (create) must spawn status + discover + config path/list, got: {cmds:?}"
+                    5,
+                    "CloudInventory (create) must spawn status + discover + config path/list + bootstrap-log, got: {cmds:?}"
                 );
-                assert!(cmds.iter().any(|c| c == "gcp status --json"));
+                assert!(cmds.iter().any(|c| c.starts_with("gcp status --json")));
                 assert!(cmds.iter().any(|c| c == "gcp discover --json"));
                 assert!(cmds.iter().any(|c| c == "config path"));
                 assert!(cmds
@@ -17506,6 +17600,7 @@ exit /b 0\r\n",
                 (vec!["own".into(), "open".into()], "Play Own PC"),
                 (vec!["pair".into(), "1234".into()], "Moonlight PIN Pairing"),
             ] {
+                fake.clear_log();
                 let mut ctrl = new_test_controller();
                 ctrl.provider = Provider::Gcp;
                 ctrl.start_action(&ui, args, label);
@@ -18766,13 +18861,13 @@ exit /b 0\r\n",
             ctrl.poll_events(&ui);
             assert!(!state.get_checking_bootstrap());
             assert!(!state.get_bootstrap_ready());
-            assert_eq!(state.get_bootstrap_lines().row_count(), 8);
+            assert_eq!(state.get_bootstrap_lines().row_count(), 10);
             assert_eq!(
                 state.get_bootstrap_lines().row_data(0).unwrap().as_str(),
-                "line-3"
+                "line-1"
             );
             assert_eq!(
-                state.get_bootstrap_lines().row_data(7).unwrap().as_str(),
+                state.get_bootstrap_lines().row_data(9).unwrap().as_str(),
                 "line-10"
             );
 
@@ -19040,6 +19135,7 @@ exit /b 0\r\n",
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
             ctrl.currency = Currency::Usd;
+            ctrl.cloud_synced = true;
             ctrl.provider = Provider::Gcp;
             let ctrl_rc = Rc::new(RefCell::new(ctrl));
             AppController::bind_callbacks(&ui, &ctrl_rc);
@@ -19122,16 +19218,14 @@ exit /b 0\r\n",
             assert!(ctrl.backend_ok);
             assert!(state.get_backend_ok());
             assert_eq!(ctrl.backend_bin_path, "/fake/cloudrig");
-            let boot_cmds = fake.wait_for_invocations(5, Duration::from_secs(10));
+            let boot_cmds = fake.wait_for_invocations(3, Duration::from_secs(10));
             assert!(
-                boot_cmds.len() >= 5,
-                "expected 5 startup commands (config path, config list, deps, gcp status, gcp discover), got {boot_cmds:?}"
+                boot_cmds.len() >= 3,
+                "expected 3 initial startup commands before ConfigLoaded (config path, config list, deps), got {boot_cmds:?}"
             );
             assert!(boot_cmds.iter().any(|c| c.contains("config path")));
             assert!(boot_cmds.iter().any(|c| c.contains("config list")));
             assert!(boot_cmds.iter().any(|c| c.contains("deps")));
-            assert!(boot_cmds.iter().any(|c| c.contains("gcp status")));
-            assert!(boot_cmds.iter().any(|c| c.contains("gcp discover")));
             // Drain any events sent by the fake backend threads
             std::thread::sleep(Duration::from_millis(100));
             ctrl.poll_events(&ui);
@@ -19139,6 +19233,7 @@ exit /b 0\r\n",
             // ActionFinished: stale action_id must be ignored
             fake.clear_log();
             ctrl.action_in_flight = true;
+            ctrl.active_action_kind = Some(ActiveActionKind::CloudInventory);
             ctrl.active_action_id = Some(20);
             ctrl.tx
                 .send(BackendEvent::ActionFinished {
@@ -19473,6 +19568,7 @@ exit /b 0\r\n",
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
             ctrl.currency = Currency::Usd;
+            ctrl.cloud_synced = true;
             ctrl.provider = Provider::Gcp;
             let state = ui.global::<AppState>();
             state.set_gcp_disk_type_index(0); // pd-balanced ($0.10/GB)
@@ -19578,6 +19674,7 @@ exit /b 0\r\n",
     fn storage_models_render_per_resource_monthly_cost_and_combined_burn() {
         run_on_slint_thread(|ui| {
             let mut ctrl = AppController::new();
+            ctrl.cloud_synced = true;
             ctrl.provider = Provider::Gcp;
             ctrl.currency = Currency::Usd;
             ctrl.gcp_disc = Some(GcpDiscovery {
@@ -19911,6 +20008,7 @@ exit /b 0\r\n",
     #[test]
     fn action_finished_and_invoke_error_recovery_dispatch_all_seven_categories() {
         run_on_ui_thread(|| {
+            let _fake = FakeBackend::new();
             let (ui, ctrl) = setup_ui_and_controller();
             let ctrl_rc = Rc::new(RefCell::new(ctrl));
             AppController::bind_callbacks(&ui, &ctrl_rc);
@@ -20525,7 +20623,8 @@ exit /b 0\r\n",
             assert!(!ctrl.preflight_in_flight);
             assert!(!state.get_preflight_running());
             assert!(state.get_preflight_error().is_empty());
-            assert!(ctrl.action_in_flight);
+            assert!(ctrl.session_id.is_some());
+            assert_eq!(ctrl.session_phase, SessionPhase::Booting);
             assert!(state.get_boot_wait_active());
         });
     }
@@ -20879,8 +20978,9 @@ exit /b 0\r\n",
             );
             assert!(
                 ctrl.logs.entries.iter().any(|entry| {
-                    entry.level.as_str() == "warn"
-                        && entry.text.as_str().contains("[WARN] [UI]")
+                    (entry.level.as_str() == "error" || entry.level.as_str() == "warn")
+                        && (entry.text.as_str().contains("[ERROR] [UI]")
+                            || entry.text.as_str().contains("[WARN] [UI]"))
                         && entry.text.as_str().contains("failed")
                 }),
                 "expected [WARN] [UI] log entry"

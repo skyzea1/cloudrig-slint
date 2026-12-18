@@ -2152,7 +2152,7 @@ pub fn classify_structured_error_for_action(raw: &str, action: &ActionContext) -
     if lower.contains("timed out after") || lower.contains("last completed stage") {
         return StructuredError {
             message: raw.to_string(),
-            code: Some("BOOT_TIMEOUT".to_string()),
+            code: Some("ACTION_TIMEOUT".to_string()),
             category: Some("timeout".to_string()),
             hint: Some(raw.trim().to_string()),
             recovery: Some(ErrorRecovery::BootTimeout),
@@ -2168,10 +2168,10 @@ pub fn classify_structured_error_for_action(raw: &str, action: &ActionContext) -
     {
         return StructuredError {
             message: raw.to_string(),
-            code: Some("SUNSHINE_AUTH_FAILED".to_string()),
+            code: Some("SUNSHINE_PAIR_FAILED".to_string()),
             category: Some("pairing".to_string()),
             hint: Some(
-                "Sunshine rejected the pairing credentials. Verify SUNSHINE_USER and SUNSHINE_PASS in Config match the VM's Sunshine Web UI login."
+                "Sunshine pairing failed: Sunshine rejected the pairing credentials. Verify SUNSHINE_USER and SUNSHINE_PASS in Config match the VM's Sunshine Web UI login."
                     .to_string(),
             ),
             recovery: None,
@@ -2188,7 +2188,7 @@ pub fn classify_structured_error_for_action(raw: &str, action: &ActionContext) -
             code: Some("SUNSHINE_PAIR_FAILED".to_string()),
             category: Some("pairing".to_string()),
             hint: Some(
-                "Sunshine rejected the PIN (it may have expired). Re-open the Moonlight PIN dialog and submit the new 4-digit PIN immediately."
+                "Sunshine pairing failed: Sunshine rejected the PIN (it may have expired). Re-open the Moonlight PIN dialog and submit the new 4-digit PIN immediately."
                     .to_string(),
             ),
             recovery: None,
@@ -2257,10 +2257,10 @@ pub fn classify_structured_error_for_action(raw: &str, action: &ActionContext) -
     {
         return StructuredError {
             message: raw.to_string(),
-            code: Some("SSH_FAILED".to_string()),
+            code: Some("SSH_CONNECT_FAILED".to_string()),
             category: Some("ssh".to_string()),
             hint: Some(
-                "SSH connection to the VM failed. Ensure the VM is running, Tailscale is connected on both ends, and retry."
+                "SSH connection to the VM failed. Ensure the VM is running, Tailscale is connected on both ends, and click Check Bootstrap or retry."
                     .to_string(),
             ),
             recovery: None,
@@ -2378,7 +2378,15 @@ fn recovery_from_backend(recovery: &str, text: &str, hint: &str) -> Option<Error
 }
 
 pub fn resolve_structured_error(message: String, ev: Option<&NdjsonEvent>) -> StructuredError {
-    let fallback = classify_structured_error(&message);
+    resolve_structured_error_for_action(message, ev, &ActionContext::default())
+}
+
+pub fn resolve_structured_error_for_action(
+    message: String,
+    ev: Option<&NdjsonEvent>,
+    action_ctx: &ActionContext,
+) -> StructuredError {
+    let fallback = classify_structured_error_for_action(&message, action_ctx);
     let Some(ev) = ev else {
         return fallback;
     };
@@ -2975,15 +2983,23 @@ fn run_action_command_blocking(
             let error = if ok {
                 None
             } else {
-                let mut structured = resolve_structured_error(
+                let mut structured = resolve_structured_error_for_action(
                     stderr_outcome.last_error_text.clone(),
                     last_error_event.as_ref(),
+                    &action_ctx,
                 );
                 if matches!(
                     structured.recovery,
                     Some(ErrorRecovery::SpotStockout { .. })
                 ) && !action_ctx.allows_spot_stockout_recovery()
                 {
+                    let action_classified = classify_structured_error_for_action(
+                        &stderr_outcome.last_error_text,
+                        &action_ctx,
+                    );
+                    if action_classified.hint.is_some() {
+                        structured.hint = action_classified.hint;
+                    }
                     structured.recovery = None;
                 }
                 Some(structured)
@@ -3077,8 +3093,8 @@ pub fn run_session(
     let boot_timeout = configured_session_boot_timeout();
     let proc_handle = ActiveProcess::new();
     let worker_handle = Arc::clone(&proc_handle);
+    let bin = find_backend();
     thread::spawn(move || {
-        let bin = find_backend();
         let mut cmd = hidden_command(&bin);
         cmd.arg("--json").args(&args);
         run_session_command_blocking(tx, session_id, cmd, label, boot_timeout, worker_handle);
@@ -6263,7 +6279,7 @@ for ($i = 0; $i -lt 2048; $i++) {
             hint.as_deref(),
             Some("Run `gcloud auth login` to refresh your session.")
         );
-        assert_eq!(recovery, None);
+        assert_eq!(recovery, Some(ErrorRecovery::CloudPermissionDenied));
 
         let (stockout_hint, stockout_recovery) = resolve_action_error_hint(
             "GCP_ZONE_STOCKOUT",
