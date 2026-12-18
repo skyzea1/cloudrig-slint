@@ -29,6 +29,14 @@ func defaultStreamRuntime() streamRuntime {
 	return streamRuntime{}.withDefaults()
 }
 
+type processStderrError struct {
+	err    error
+	stderr string
+}
+
+func (e *processStderrError) Error() string { return e.err.Error() }
+func (e *processStderrError) Unwrap() error { return e.err }
+
 func (r streamRuntime) withDefaults() streamRuntime {
 	if r.resolveTool == nil {
 		r.resolveTool = resolveToolFunc
@@ -52,10 +60,18 @@ func (r streamRuntime) withDefaults() streamRuntime {
 	if r.startAndWait == nil {
 		r.startAndWait = func(ctx context.Context, bin string, args ...string) (func() error, error) {
 			cmd := exec.CommandContext(ctx, bin, args...)
+			stderrBuf := &limitedBuffer{max: 4096}
+			cmd.Stderr = stderrBuf
 			if err := cmd.Start(); err != nil {
 				return nil, err
 			}
-			return cmd.Wait, nil
+			return func() error {
+				err := cmd.Wait()
+				if err != nil && stderrBuf.buf.Len() > 0 {
+					return &processStderrError{err: err, stderr: stderrBuf.buf.String()}
+				}
+				return err
+			}, nil
 		}
 	}
 	if r.startDetached == nil {

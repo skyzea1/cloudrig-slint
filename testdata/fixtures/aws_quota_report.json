@@ -1,0 +1,24 @@
+{
+  "provider": "aws",
+  "region": "ap-southeast-1",
+  "all_ok": true,
+  "quotas": [
+    {
+      "code": "L-3819A6DF",
+      "name": "All G and VT Spot Instance Requests",
+      "limit": 4,
+      "unit": "vCPU",
+      "ok": true,
+      "note": "Needs >= 4 vCPUs for g4dn.xlarge / g5.xlarge / g6.xlarge Spot"
+    },
+    {
+      "code": "L-DB2E81BA",
+      "name": "Running On-Demand G and VT instances",
+      "limit": 0,
+      "unit": "vCPU",
+      "ok": false,
+      "note": "Current limit is 0 vCPUs — request >= 4 vCPUs in AWS Service Quotas"
+    }
+  ],
+  "console_url": "https://ap-southeast-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF"
+}
