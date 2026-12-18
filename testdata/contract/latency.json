@@ -1,0 +1,27 @@
+{
+  "provider": "gcp",
+  "recommended_region": "asia-southeast1",
+  "recommended_ms": 18,
+  "measured_at": "2026-01-01T00:00:00Z",
+  "duration_ms": 420,
+  "regions": [
+    {
+      "region": "asia-southeast1",
+      "endpoint": "storage.asia-southeast1.rep.googleapis.com:443",
+      "reachable": true,
+      "median_ms": 18,
+      "samples_ms": [
+        17,
+        18,
+        21
+      ]
+    },
+    {
+      "region": "asia-east1",
+      "endpoint": "storage.asia-east1.rep.googleapis.com:443",
+      "reachable": false,
+      "median_ms": 0,
+      "error": "i/o timeout"
+    }
+  ]
+}

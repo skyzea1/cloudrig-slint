@@ -1,0 +1,18 @@
+{
+  "provider": "gcp",
+  "exists": true,
+  "name": "cloudrig-gcp-l4",
+  "project": "demo-proj",
+  "zone": "asia-southeast1-b",
+  "machine_type": "g2-standard-4",
+  "gpu_type": "nvidia-l4",
+  "spot": true,
+  "status": "RUNNING",
+  "external_ip": "203.0.113.42",
+  "internal_ip": "10.148.0.12",
+  "tailscale_ip": "100.64.0.10",
+  "sunshine_ready": true,
+  "network_tier": "STANDARD",
+  "est_hourly_usd": 0.34,
+  "last_start_time": "2026-01-01T00:00:00Z"
+}

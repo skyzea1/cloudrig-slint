@@ -1,0 +1,8 @@
+{
+  "host": "100.64.0.10",
+  "ready": true,
+  "lines": [
+    "[cloudrig] Installing NVIDIA driver and Sunshine...",
+    "[cloudrig] Bootstrap complete"
+  ]
+}

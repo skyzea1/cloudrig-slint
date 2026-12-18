@@ -807,6 +807,74 @@ func TestRunTopLevelStopAndDestroyForwardFlags(t *testing.T) {
 			t.Fatalf("aws destroy args = %v, want %v", *awsCalls, want)
 		}
 	})
+
+	t.Run("gcp status forwards name and zone flags", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "gcp"})
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"status", "--name", "gaming-vm", "--zone", "asia-southeast1-b"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if len(*awsCalls) != 0 {
+			t.Fatalf("expected no AWS calls, got %v", *awsCalls)
+		}
+		want := []string{"status", "--name", "gaming-vm", "--zone", "asia-southeast1-b"}
+		if len(*gcpCalls) != 1 || !slices.Equal((*gcpCalls)[0], want) {
+			t.Fatalf("gcp status args = %v, want %v", *gcpCalls, want)
+		}
+	})
+
+	t.Run("aws status forwards instance-id flag", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "aws"})
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"status", "--instance-id", "i-0abc1234567890def"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if len(*gcpCalls) != 0 {
+			t.Fatalf("expected no GCP calls, got %v", *gcpCalls)
+		}
+		want := []string{"status", "--instance-id", "i-0abc1234567890def"}
+		if len(*awsCalls) != 1 || !slices.Equal((*awsCalls)[0], want) {
+			t.Fatalf("aws status args = %v, want %v", *awsCalls, want)
+		}
+	})
+
+	t.Run("gcp open forwards name and zone flags", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "gcp"})
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"open", "--name", "gaming-vm", "--zone", "us-central1-a"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if len(*awsCalls) != 0 {
+			t.Fatalf("expected no AWS calls, got %v", *awsCalls)
+		}
+		want := []string{"open", "--name", "gaming-vm", "--zone", "us-central1-a"}
+		if len(*gcpCalls) != 1 || !slices.Equal((*gcpCalls)[0], want) {
+			t.Fatalf("gcp open args = %v, want %v", *gcpCalls, want)
+		}
+	})
+
+	t.Run("aws open forwards instance-id flag", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "aws"})
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"open", "--instance-id", "i-0abc1234567890def"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if len(*gcpCalls) != 0 {
+			t.Fatalf("expected no GCP calls, got %v", *gcpCalls)
+		}
+		want := []string{"open", "--instance-id", "i-0abc1234567890def"}
+		if len(*awsCalls) != 1 || !slices.Equal((*awsCalls)[0], want) {
+			t.Fatalf("aws open args = %v, want %v", *awsCalls, want)
+		}
+	})
 }
 
 func TestRunDispatchAndBuiltins(t *testing.T) {

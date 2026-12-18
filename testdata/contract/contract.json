@@ -1,0 +1,1413 @@
+{
+  "events_version": 7,
+  "global_flags": [
+    {
+      "name": "--json",
+      "value_type": "bool",
+      "description": "Emit structured JSON on stdout and NDJSON progress events on stderr"
+    },
+    {
+      "name": "--version",
+      "value_type": "bool",
+      "description": "Print CLI version and NDJSON events version"
+    },
+    {
+      "name": "--contract",
+      "value_type": "bool",
+      "description": "Print structured JSON command, flag, and NDJSON event contract"
+    },
+    {
+      "name": "--help",
+      "aliases": [
+        "-h"
+      ],
+      "value_type": "bool",
+      "description": "Show available commands"
+    }
+  ],
+  "events": [
+    {
+      "type": "step",
+      "description": "Named stage progress update (running or ok)",
+      "fields": [
+        {
+          "name": "t",
+          "type": "string",
+          "required": true,
+          "description": "Event type ('step')"
+        },
+        {
+          "name": "id",
+          "type": "string",
+          "required": true,
+          "description": "Stage identifier"
+        },
+        {
+          "name": "state",
+          "type": "string",
+          "required": true,
+          "description": "Stage state ('running' or 'ok')"
+        },
+        {
+          "name": "text",
+          "type": "string",
+          "required": true,
+          "description": "Human-readable progress text"
+        },
+        {
+          "name": "ts",
+          "type": "string",
+          "required": true,
+          "description": "UTC RFC3339 timestamp"
+        }
+      ]
+    },
+    {
+      "type": "info",
+      "description": "Informational message",
+      "fields": [
+        {
+          "name": "t",
+          "type": "string",
+          "required": true,
+          "description": "Event type ('info')"
+        },
+        {
+          "name": "text",
+          "type": "string",
+          "required": true,
+          "description": "Informational message text"
+        },
+        {
+          "name": "ts",
+          "type": "string",
+          "required": true,
+          "description": "UTC RFC3339 timestamp"
+        }
+      ]
+    },
+    {
+      "type": "warn",
+      "description": "Non-fatal warning message",
+      "fields": [
+        {
+          "name": "t",
+          "type": "string",
+          "required": true,
+          "description": "Event type ('warn')"
+        },
+        {
+          "name": "text",
+          "type": "string",
+          "required": true,
+          "description": "Warning message text"
+        },
+        {
+          "name": "ts",
+          "type": "string",
+          "required": true,
+          "description": "UTC RFC3339 timestamp"
+        }
+      ]
+    },
+    {
+      "type": "error",
+      "description": "Error or fatal diagnostic message",
+      "fields": [
+        {
+          "name": "t",
+          "type": "string",
+          "required": true,
+          "description": "Event type ('error')"
+        },
+        {
+          "name": "text",
+          "type": "string",
+          "required": true,
+          "description": "Error message text"
+        },
+        {
+          "name": "ts",
+          "type": "string",
+          "required": true,
+          "description": "UTC RFC3339 timestamp"
+        }
+      ]
+    },
+    {
+      "type": "end",
+      "description": "Final command exit status event",
+      "fields": [
+        {
+          "name": "t",
+          "type": "string",
+          "required": true,
+          "description": "Event type ('end')"
+        },
+        {
+          "name": "rc",
+          "type": "int",
+          "required": true,
+          "description": "Process exit code"
+        },
+        {
+          "name": "ts",
+          "type": "string",
+          "required": true,
+          "description": "UTC RFC3339 timestamp"
+        }
+      ]
+    }
+  ],
+  "error_schema": {
+    "events": [
+      "error",
+      "warn"
+    ],
+    "categories": [
+      "capacity",
+      "quota",
+      "auth",
+      "tool",
+      "network",
+      "pairing",
+      "bootstrap",
+      "timeout"
+    ],
+    "fields": [
+      {
+        "name": "code",
+        "type": "string",
+        "optional": true,
+        "description": "Stable machine-readable error code (e.g. GCP_AUTH_EXPIRED, SPOT_STOCKOUT, SSH_CONNECT_FAILED)."
+      },
+      {
+        "name": "category",
+        "type": "string",
+        "optional": true,
+        "description": "High-level failure domain such as auth, capacity, quota, tool, network, pairing, bootstrap, or timeout."
+      },
+      {
+        "name": "hint",
+        "type": "string",
+        "optional": true,
+        "description": "Actionable, secret-redacted recovery guidance suitable for display in CLI or GUI hint banners."
+      },
+      {
+        "name": "recovery",
+        "type": "string",
+        "optional": true,
+        "description": "Structured recovery strategy identifier (e.g. spot_stockout, refresh_gcp_auth, check_bootstrap, retry_pair)."
+      }
+    ]
+  },
+  "commands": [
+    {
+      "path": [
+        "gcp"
+      ],
+      "summary": "GCP Compute Engine Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, machines, regions, quota, spend",
+      "json": true,
+      "subcommands": [
+        {
+          "path": [
+            "gcp",
+            "discover"
+          ],
+          "summary": "Discover GCP projects, zones, GPU presets, live Spot prices, VMs, disks, snapshots, firewalls, and schedules",
+          "json": true,
+          "output_type": "gcp.DiscoveryResult"
+        },
+        {
+          "path": [
+            "gcp",
+            "machines"
+          ],
+          "summary": "List discovered GCP GPU machine presets",
+          "json": true,
+          "output_type": "[]gcp.MachinePreset"
+        },
+        {
+          "path": [
+            "gcp",
+            "regions"
+          ],
+          "summary": "List discovered GCP zones",
+          "json": true,
+          "output_type": "[]string"
+        },
+        {
+          "path": [
+            "gcp",
+            "quota"
+          ],
+          "summary": "Check live GCP global and regional GPU quotas",
+          "json": true,
+          "output_type": "gcp.QuotaReport"
+        },
+        {
+          "path": [
+            "gcp",
+            "spend"
+          ],
+          "summary": "Show GCP month-to-date spend from local ledger",
+          "json": true,
+          "output_type": "gcp.SpendReport"
+        },
+        {
+          "path": [
+            "gcp",
+            "test"
+          ],
+          "summary": "Test GCP authentication and configured zone/region",
+          "json": true
+        },
+        {
+          "path": [
+            "gcp",
+            "status"
+          ],
+          "summary": "Show GCP VM status and streaming readiness",
+          "json": true,
+          "output_type": "gcp.InstanceStatus",
+          "flags": [
+            {
+              "name": "--name",
+              "value_type": "string",
+              "description": "Target GCP VM or disk name override"
+            },
+            {
+              "name": "--zone",
+              "value_type": "string",
+              "description": "Target GCP zone override"
+            }
+          ]
+        },
+        {
+          "path": [
+            "gcp",
+            "init"
+          ],
+          "aliases": [
+            "create"
+          ],
+          "summary": "Create a GCP Spot or On-Demand GPU VM",
+          "json": true,
+          "flags": [
+            {
+              "name": "--on-demand",
+              "value_type": "bool",
+              "description": "Provision a standard On-Demand VM instead of Spot"
+            }
+          ]
+        },
+        {
+          "path": [
+            "gcp",
+            "start"
+          ],
+          "summary": "Start a stopped GCP GPU VM",
+          "json": true,
+          "flags": [
+            {
+              "name": "--name",
+              "value_type": "string",
+              "description": "Target GCP VM or disk name override"
+            },
+            {
+              "name": "--zone",
+              "value_type": "string",
+              "description": "Target GCP zone override"
+            }
+          ]
+        },
+        {
+          "path": [
+            "gcp",
+            "open"
+          ],
+          "summary": "Start the GCP GPU VM if stopped and launch Moonlight",
+          "json": true,
+          "flags": [
+            {
+              "name": "--name",
+              "value_type": "string",
+              "description": "Target GCP VM or disk name override"
+            },
+            {
+              "name": "--zone",
+              "value_type": "string",
+              "description": "Target GCP zone override"
+            }
+          ]
+        },
+        {
+          "path": [
+            "gcp",
+            "stop"
+          ],
+          "summary": "Stop a running GCP GPU VM to halt GPU billing",
+          "json": true,
+          "flags": [
+            {
+              "name": "--name",
+              "value_type": "string",
+              "description": "Target GCP VM or disk name override"
+            },
+            {
+              "name": "--zone",
+              "value_type": "string",
+              "description": "Target GCP zone override"
+            }
+          ]
+        },
+        {
+          "path": [
+            "gcp",
+            "destroy"
+          ],
+          "aliases": [
+            "delete"
+          ],
+          "summary": "Delete a GCP GPU VM (optionally including persistent games disk, snapshots, and schedule)",
+          "json": true,
+          "flags": [
+            {
+              "name": "--include-disks",
+              "aliases": [
+                "--all",
+                "--purge"
+              ],
+              "value_type": "bool",
+              "description": "Also delete persistent disks/volumes, snapshots, and daily stop schedules"
+            },
+            {
+              "name": "--include-snapshots",
+              "value_type": "bool",
+              "description": "Also delete global disk snapshots during destroy"
+            },
+            {
+              "name": "--name",
+              "value_type": "string",
+              "description": "Target GCP VM or disk name override"
+            },
+            {
+              "name": "--zone",
+              "value_type": "string",
+              "description": "Target GCP zone override"
+            }
+          ]
+        },
+        {
+          "path": [
+            "gcp",
+            "image"
+          ],
+          "summary": "Manage reusable GCP custom VM images",
+          "json": true,
+          "subcommands": [
+            {
+              "path": [
+                "gcp",
+                "image",
+                "create"
+              ],
+              "summary": "Stop VM if running and bake a reusable GCP custom image from its boot disk",
+              "json": true,
+              "flags": [
+                {
+                  "name": "--name",
+                  "value_type": "string",
+                  "description": "Target GCP VM or disk name override"
+                },
+                {
+                  "name": "--zone",
+                  "value_type": "string",
+                  "description": "Target GCP zone override"
+                },
+                {
+                  "name": "--image-name",
+                  "value_type": "string",
+                  "description": "Custom GCP image name override"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "path": [
+            "gcp",
+            "disk"
+          ],
+          "summary": "Attach, resize, restore, or delete GCP persistent disks",
+          "json": true,
+          "subcommands": [
+            {
+              "path": [
+                "gcp",
+                "disk",
+                "attach"
+              ],
+              "summary": "Attach the persistent games disk to a GCP VM",
+              "json": true,
+              "flags": [
+                {
+                  "name": "--name",
+                  "value_type": "string",
+                  "description": "Target GCP VM or disk name override"
+                },
+                {
+                  "name": "--zone",
+                  "value_type": "string",
+                  "description": "Target GCP zone override"
+                },
+                {
+                  "name": "--size",
+                  "value_type": "int",
+                  "description": "Optional disk size in GB when creating a new disk"
+                }
+              ]
+            },
+            {
+              "path": [
+                "gcp",
+                "disk",
+                "resize"
+              ],
+              "summary": "Grow a GCP persistent disk to a new size in GB",
+              "json": true,
+              "flags": [
+                {
+                  "name": "--games",
+                  "value_type": "bool",
+                  "description": "Target the persistent games disk (default)"
+                },
+                {
+                  "name": "--boot",
+                  "value_type": "bool",
+                  "description": "Target the VM boot disk"
+                },
+                {
+                  "name": "--name",
+                  "value_type": "string",
+                  "description": "Target GCP VM or disk name override"
+                },
+                {
+                  "name": "--zone",
+                  "value_type": "string",
+                  "description": "Target GCP zone override"
+                }
+              ],
+              "args": [
+                {
+                  "name": "size-gb",
+                  "required": true,
+                  "description": "New disk size in GB"
+                }
+              ]
+            },
+            {
+              "path": [
+                "gcp",
+                "disk",
+                "restore"
+              ],
+              "summary": "Restore the persistent games disk from a snapshot",
+              "json": true,
+              "flags": [
+                {
+                  "name": "--size",
+                  "value_type": "int",
+                  "description": "Optional restored disk size in GB"
+                },
+                {
+                  "name": "--name",
+                  "value_type": "string",
+                  "description": "Target GCP VM or disk name override"
+                },
+                {
+                  "name": "--zone",
+                  "value_type": "string",
+                  "description": "Target GCP zone override"
+                }
+              ],
+              "args": [
+                {
+                  "name": "snapshot-name",
+                  "required": true,
+                  "description": "Snapshot name to restore from"
+                }
+              ]
+            },
+            {
+              "path": [
+                "gcp",
+                "disk",
+                "delete"
+              ],
+              "summary": "Delete an unattached GCP persistent disk",
+              "json": true,
+              "flags": [
+                {
+                  "name": "--zone",
+                  "value_type": "string",
+                  "description": "Target GCP zone override"
+                }
+              ],
+              "args": [
+                {
+                  "name": "disk-name",
+                  "required": true,
+                  "description": "Persistent disk name to delete"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "path": [
+            "gcp",
+            "snapshot"
+          ],
+          "summary": "List, create, or delete GCP persistent disk snapshots",
+          "json": true,
+          "subcommands": [
+            {
+              "path": [
+                "gcp",
+                "snapshot",
+                "list"
+              ],
+              "summary": "List GCP disk snapshots",
+              "json": true,
+              "output_type": "[]gcp.SnapshotInfo"
+            },
+            {
+              "path": [
+                "gcp",
+                "snapshot",
+                "create"
+              ],
+              "summary": "Create a snapshot of the persistent games disk",
+              "json": true,
+              "flags": [
+                {
+                  "name": "--name",
+                  "value_type": "string",
+                  "description": "Target GCP VM or disk name override"
+                },
+                {
+                  "name": "--zone",
+                  "value_type": "string",
+                  "description": "Target GCP zone override"
+                },
+                {
+                  "name": "--disk",
+                  "value_type": "string",
+                  "description": "Target persistent disk name override"
+                }
+              ]
+            },
+            {
+              "path": [
+                "gcp",
+                "snapshot",
+                "delete"
+              ],
+              "summary": "Delete a GCP disk snapshot",
+              "json": true,
+              "args": [
+                {
+                  "name": "snapshot-name",
+                  "required": true,
+                  "description": "Snapshot name to delete"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "path": [
+            "gcp",
+            "watchdog"
+          ],
+          "summary": "Attach GCP cloud-side daily stop schedule or sync Layer 2 watchdog limits",
+          "json": true,
+          "flags": [
+            {
+              "name": "--name",
+              "value_type": "string",
+              "description": "Target GCP VM or disk name override"
+            },
+            {
+              "name": "--zone",
+              "value_type": "string",
+              "description": "Target GCP zone override"
+            },
+            {
+              "name": "--sync-limits",
+              "value_type": "bool",
+              "description": "Sync Layer 2 watchdog idle and max-session limits to cloud instance metadata"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": [
+        "aws"
+      ],
+      "summary": "AWS EC2 Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, quota, spend",
+      "json": true,
+      "subcommands": [
+        {
+          "path": [
+            "aws",
+            "discover"
+          ],
+          "summary": "Discover AWS regions, GPU instance presets, live Spot prices, EC2 instances, and EBS volumes",
+          "json": true,
+          "output_type": "aws.DiscoveryResult"
+        },
+        {
+          "path": [
+            "aws",
+            "quota"
+          ],
+          "summary": "Check live AWS EC2 GPU service quotas",
+          "json": true,
+          "output_type": "aws.QuotaReport"
+        },
+        {
+          "path": [
+            "aws",
+            "spend"
+          ],
+          "summary": "Fetch AWS month-to-date unblended spend from Cost Explorer",
+          "json": true,
+          "output_type": "aws.SpendReport"
+        },
+        {
+          "path": [
+            "aws",
+            "test"
+          ],
+          "summary": "Test AWS authentication and configured region",
+          "json": true
+        },
+        {
+          "path": [
+            "aws",
+            "status"
+          ],
+          "summary": "Show AWS EC2 instance status and streaming readiness",
+          "json": true,
+          "output_type": "aws.InstanceStatus",
+          "flags": [
+            {
+              "name": "--instance-id",
+              "value_type": "string",
+              "description": "Target AWS EC2 instance ID override"
+            }
+          ]
+        },
+        {
+          "path": [
+            "aws",
+            "init"
+          ],
+          "aliases": [
+            "create"
+          ],
+          "summary": "Launch an AWS EC2 Spot or On-Demand GPU instance",
+          "json": true,
+          "flags": [
+            {
+              "name": "--on-demand",
+              "value_type": "bool",
+              "description": "Provision a standard On-Demand VM instead of Spot"
+            }
+          ]
+        },
+        {
+          "path": [
+            "aws",
+            "start"
+          ],
+          "summary": "Start a stopped AWS EC2 GPU instance",
+          "json": true,
+          "flags": [
+            {
+              "name": "--instance-id",
+              "value_type": "string",
+              "description": "Target AWS EC2 instance ID override"
+            }
+          ]
+        },
+        {
+          "path": [
+            "aws",
+            "open"
+          ],
+          "summary": "Start the AWS EC2 GPU instance if stopped and launch Moonlight",
+          "json": true,
+          "flags": [
+            {
+              "name": "--instance-id",
+              "value_type": "string",
+              "description": "Target AWS EC2 instance ID override"
+            }
+          ]
+        },
+        {
+          "path": [
+            "aws",
+            "stop"
+          ],
+          "summary": "Stop a running AWS EC2 GPU instance to halt GPU billing",
+          "json": true,
+          "flags": [
+            {
+              "name": "--instance-id",
+              "value_type": "string",
+              "description": "Target AWS EC2 instance ID override"
+            }
+          ]
+        },
+        {
+          "path": [
+            "aws",
+            "destroy"
+          ],
+          "aliases": [
+            "delete"
+          ],
+          "summary": "Terminate an AWS EC2 GPU instance (optionally deleting related EBS volumes)",
+          "json": true,
+          "flags": [
+            {
+              "name": "--include-disks",
+              "aliases": [
+                "--all",
+                "--purge"
+              ],
+              "value_type": "bool",
+              "description": "Also delete persistent disks/volumes, snapshots, and daily stop schedules"
+            },
+            {
+              "name": "--instance-id",
+              "value_type": "string",
+              "description": "Target AWS EC2 instance ID override"
+            }
+          ]
+        },
+        {
+          "path": [
+            "aws",
+            "disk"
+          ],
+          "aliases": [
+            "volume"
+          ],
+          "summary": "Resize or delete AWS EBS volumes",
+          "json": true,
+          "subcommands": [
+            {
+              "path": [
+                "aws",
+                "disk",
+                "resize"
+              ],
+              "summary": "Grow an AWS EBS volume to a new size in GB",
+              "json": true,
+              "args": [
+                {
+                  "name": "volume-id",
+                  "required": true,
+                  "description": "EBS volume ID to resize"
+                },
+                {
+                  "name": "size-gb",
+                  "required": true,
+                  "description": "New volume size in GB"
+                }
+              ]
+            },
+            {
+              "path": [
+                "aws",
+                "disk",
+                "delete"
+              ],
+              "summary": "Delete an unattached AWS EBS volume",
+              "json": true,
+              "args": [
+                {
+                  "name": "volume-id",
+                  "required": true,
+                  "description": "EBS volume ID to delete"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "path": [
+            "aws",
+            "snapshot"
+          ],
+          "summary": "List, create, or delete AWS EBS snapshots",
+          "json": true,
+          "subcommands": [
+            {
+              "path": [
+                "aws",
+                "snapshot",
+                "list"
+              ],
+              "summary": "List AWS EBS snapshots",
+              "json": true,
+              "output_type": "[]aws.SnapshotInfo"
+            },
+            {
+              "path": [
+                "aws",
+                "snapshot",
+                "create"
+              ],
+              "summary": "Create an EBS snapshot of a volume",
+              "json": true,
+              "flags": [
+                {
+                  "name": "--description",
+                  "value_type": "string",
+                  "description": "Optional snapshot description"
+                }
+              ],
+              "args": [
+                {
+                  "name": "volume-id",
+                  "required": true,
+                  "description": "EBS volume ID to snapshot"
+                }
+              ]
+            },
+            {
+              "path": [
+                "aws",
+                "snapshot",
+                "delete"
+              ],
+              "summary": "Delete an AWS EBS snapshot",
+              "json": true,
+              "args": [
+                {
+                  "name": "snapshot-id",
+                  "required": true,
+                  "description": "EBS snapshot ID to delete"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "path": [
+            "aws",
+            "watchdog"
+          ],
+          "summary": "Arm AWS EventBridge Scheduler daily stop schedule or sync Layer 2 watchdog limits",
+          "json": true,
+          "flags": [
+            {
+              "name": "--instance-id",
+              "value_type": "string",
+              "description": "Target AWS EC2 instance ID override"
+            },
+            {
+              "name": "--sync-limits",
+              "value_type": "bool",
+              "description": "Sync Layer 2 watchdog idle and max-session limits to cloud instance metadata"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": [
+        "preflight"
+      ],
+      "summary": "verify cloud credentials, TAILSCALE_AUTH_KEY, local Tailscale login, and Moonlight readiness (--provider gcp|aws [--json])",
+      "json": true,
+      "output_type": "preflight.Report",
+      "flags": [
+        {
+          "name": "--provider",
+          "aliases": [
+            "-p"
+          ],
+          "value_type": "string",
+          "description": "Cloud provider override (gcp or aws)"
+        }
+      ]
+    },
+    {
+      "path": [
+        "latency"
+      ],
+      "summary": "measure TCP round-trip latency across GCP or AWS regions (--provider gcp|aws [--regions r1,r2] [--json])",
+      "json": true,
+      "output_type": "latency.Report",
+      "flags": [
+        {
+          "name": "--provider",
+          "aliases": [
+            "-p"
+          ],
+          "value_type": "string",
+          "description": "Cloud provider to probe (gcp or aws)"
+        },
+        {
+          "name": "--regions",
+          "value_type": "csv",
+          "description": "Comma-separated list of regions to probe"
+        }
+      ],
+      "args": [
+        {
+          "name": "provider",
+          "description": "Optional positional provider override (gcp or aws)"
+        }
+      ]
+    },
+    {
+      "path": [
+        "own"
+      ],
+      "summary": "stream to your own home PC / server via Tailscale or LAN (zero cloud cost): status, wake, open, pair",
+      "json": true,
+      "subcommands": [
+        {
+          "path": [
+            "own",
+            "status"
+          ],
+          "summary": "Show Own PC host resolution, reachability, and zero-cost billing note",
+          "json": true,
+          "output_type": "own.Status"
+        },
+        {
+          "path": [
+            "own",
+            "wake"
+          ],
+          "summary": "Send a Wake-on-LAN magic packet to your Own PC and wait for readiness",
+          "json": true
+        },
+        {
+          "path": [
+            "own",
+            "open"
+          ],
+          "aliases": [
+            "start"
+          ],
+          "summary": "Launch Moonlight against your Own PC over Tailscale or LAN",
+          "json": true
+        },
+        {
+          "path": [
+            "own",
+            "pair"
+          ],
+          "summary": "Submit a 4-digit Moonlight pairing PIN to Sunshine on your Own PC",
+          "json": true,
+          "args": [
+            {
+              "name": "pin",
+              "required": true,
+              "description": "4-digit Moonlight pairing PIN"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": [
+        "status"
+      ],
+      "summary": "show status of the active cloud provider (GCP or AWS)",
+      "json": true,
+      "output_type": "gcp.InstanceStatus|aws.InstanceStatus",
+      "flags": [
+        {
+          "name": "--name",
+          "value_type": "string",
+          "description": "Target GCP VM or disk name override"
+        },
+        {
+          "name": "--zone",
+          "value_type": "string",
+          "description": "Target GCP zone override"
+        },
+        {
+          "name": "--instance-id",
+          "value_type": "string",
+          "description": "Target AWS EC2 instance ID override"
+        }
+      ]
+    },
+    {
+      "path": [
+        "open"
+      ],
+      "summary": "start the active cloud box if stopped and launch Moonlight (auto-stops on exit when enabled)",
+      "json": true,
+      "flags": [
+        {
+          "name": "--name",
+          "value_type": "string",
+          "description": "Target GCP VM or disk name override"
+        },
+        {
+          "name": "--zone",
+          "value_type": "string",
+          "description": "Target GCP zone override"
+        },
+        {
+          "name": "--instance-id",
+          "value_type": "string",
+          "description": "Target AWS EC2 instance ID override"
+        }
+      ]
+    },
+    {
+      "path": [
+        "stop"
+      ],
+      "summary": "stop the active cloud box to halt GPU billing",
+      "json": true,
+      "flags": [
+        {
+          "name": "--name",
+          "value_type": "string",
+          "description": "Target GCP VM or disk name override"
+        },
+        {
+          "name": "--zone",
+          "value_type": "string",
+          "description": "Target GCP zone override"
+        },
+        {
+          "name": "--instance-id",
+          "value_type": "string",
+          "description": "Target AWS EC2 instance ID override"
+        }
+      ]
+    },
+    {
+      "path": [
+        "destroy"
+      ],
+      "summary": "delete the active cloud box (keeps persistent GCP games disk)",
+      "json": true,
+      "flags": [
+        {
+          "name": "--include-disks",
+          "aliases": [
+            "--all",
+            "--purge"
+          ],
+          "value_type": "bool",
+          "description": "Also delete persistent disks/volumes, snapshots, and daily stop schedules"
+        },
+        {
+          "name": "--include-snapshots",
+          "value_type": "bool",
+          "description": "Also delete global disk snapshots during destroy"
+        },
+        {
+          "name": "--name",
+          "value_type": "string",
+          "description": "Target GCP VM or disk name override"
+        },
+        {
+          "name": "--zone",
+          "value_type": "string",
+          "description": "Target GCP zone override"
+        },
+        {
+          "name": "--instance-id",
+          "value_type": "string",
+          "description": "Target AWS EC2 instance ID override"
+        }
+      ]
+    },
+    {
+      "path": [
+        "pair"
+      ],
+      "summary": "submit a 4-digit Moonlight pairing PIN or check Sunshine pairing status ([--provider gcp|aws] \u003cPIN\u003e | status)",
+      "json": true,
+      "flags": [
+        {
+          "name": "--provider",
+          "aliases": [
+            "-p"
+          ],
+          "value_type": "string",
+          "description": "Cloud provider override (gcp or aws)"
+        },
+        {
+          "name": "--name",
+          "value_type": "string",
+          "description": "Target GCP VM or disk name override"
+        },
+        {
+          "name": "--zone",
+          "value_type": "string",
+          "description": "Target GCP zone override"
+        },
+        {
+          "name": "--instance-id",
+          "value_type": "string",
+          "description": "Target AWS EC2 instance ID override"
+        },
+        {
+          "name": "--tailscale-host",
+          "value_type": "string",
+          "description": "Target Tailscale hostname override"
+        }
+      ],
+      "args": [
+        {
+          "name": "pin",
+          "description": "4-digit Moonlight pairing PIN"
+        }
+      ],
+      "subcommands": [
+        {
+          "path": [
+            "pair",
+            "status"
+          ],
+          "summary": "Check whether Moonlight is already paired with Sunshine on the target host",
+          "json": true,
+          "output_type": "stream.PairingStatus",
+          "flags": [
+            {
+              "name": "--provider",
+              "aliases": [
+                "-p"
+              ],
+              "value_type": "string",
+              "description": "Cloud provider override (gcp or aws)"
+            },
+            {
+              "name": "--name",
+              "value_type": "string",
+              "description": "Target GCP VM or disk name override"
+            },
+            {
+              "name": "--zone",
+              "value_type": "string",
+              "description": "Target GCP zone override"
+            },
+            {
+              "name": "--instance-id",
+              "value_type": "string",
+              "description": "Target AWS EC2 instance ID override"
+            },
+            {
+              "name": "--tailscale-host",
+              "value_type": "string",
+              "description": "Target Tailscale hostname override"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": [
+        "moonlight"
+      ],
+      "summary": "open the Moonlight desktop app without starting a stream",
+      "json": true
+    },
+    {
+      "path": [
+        "logs"
+      ],
+      "aliases": [
+        "bootstrap-log"
+      ],
+      "summary": "fetch live bootstrap status and recent /var/log/cloudrig-bootstrap.log over SSH ([--provider gcp|aws] [--json])",
+      "json": true,
+      "output_type": "stream.BootstrapStatus",
+      "flags": [
+        {
+          "name": "--provider",
+          "aliases": [
+            "-p"
+          ],
+          "value_type": "string",
+          "description": "Cloud provider override (gcp or aws)"
+        },
+        {
+          "name": "--name",
+          "value_type": "string",
+          "description": "Target GCP VM or disk name override"
+        },
+        {
+          "name": "--zone",
+          "value_type": "string",
+          "description": "Target GCP zone override"
+        },
+        {
+          "name": "--instance-id",
+          "value_type": "string",
+          "description": "Target AWS EC2 instance ID override"
+        },
+        {
+          "name": "--tailscale-host",
+          "value_type": "string",
+          "description": "Target Tailscale hostname override"
+        }
+      ]
+    },
+    {
+      "path": [
+        "ssh"
+      ],
+      "summary": "open an interactive SSH session to the cloud box over Tailscale",
+      "json": false,
+      "flags": [
+        {
+          "name": "--provider",
+          "aliases": [
+            "-p"
+          ],
+          "value_type": "string",
+          "description": "Cloud provider override (gcp or aws)"
+        },
+        {
+          "name": "--name",
+          "value_type": "string",
+          "description": "Target GCP VM or disk name override"
+        },
+        {
+          "name": "--zone",
+          "value_type": "string",
+          "description": "Target GCP zone override"
+        },
+        {
+          "name": "--instance-id",
+          "value_type": "string",
+          "description": "Target AWS EC2 instance ID override"
+        },
+        {
+          "name": "--tailscale-host",
+          "value_type": "string",
+          "description": "Target Tailscale hostname override"
+        }
+      ]
+    },
+    {
+      "path": [
+        "config"
+      ],
+      "summary": "read or update .env settings: list, get \u003cKEY\u003e, set \u003cKEY\u003e \u003cVALUE\u003e",
+      "json": true,
+      "subcommands": [
+        {
+          "path": [
+            "config",
+            "list"
+          ],
+          "summary": "List all .env configuration keys and values",
+          "json": true,
+          "output_type": "map[string]string",
+          "flags": [
+            {
+              "name": "--reveal-secrets",
+              "value_type": "bool",
+              "description": "Include unmasked secret values instead of masked placeholders"
+            }
+          ]
+        },
+        {
+          "path": [
+            "config",
+            "path"
+          ],
+          "summary": "Print the absolute path to the active .env configuration file",
+          "json": false,
+          "output_type": "string"
+        },
+        {
+          "path": [
+            "config",
+            "get"
+          ],
+          "summary": "Print the value of a single .env configuration key",
+          "json": false,
+          "output_type": "string",
+          "flags": [
+            {
+              "name": "--reveal-secrets",
+              "value_type": "bool",
+              "description": "Print the unmasked secret value instead of a masked placeholder"
+            }
+          ],
+          "args": [
+            {
+              "name": "key",
+              "required": true,
+              "description": "Configuration key name"
+            }
+          ]
+        },
+        {
+          "path": [
+            "config",
+            "set"
+          ],
+          "summary": "Update one or more .env settings via --stdin, KEY=VALUE batch args, or KEY VALUE",
+          "json": true,
+          "flags": [
+            {
+              "name": "--stdin",
+              "value_type": "bool",
+              "description": "Read KEY=VALUE lines or a JSON object from stdin (required for secret keys)"
+            }
+          ],
+          "args": [
+            {
+              "name": "entry",
+              "variadic": true,
+              "description": "KEY VALUE pair or one or more KEY=VALUE batch entries"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": [
+        "deps"
+      ],
+      "summary": "check local Windows tools (Moonlight, Tailscale, gcloud, aws, ssh)",
+      "json": true,
+      "output_type": "[]stream.DepStatus"
+    },
+    {
+      "path": [
+        "help"
+      ],
+      "aliases": [
+        "-h",
+        "--help"
+      ],
+      "summary": "show available commands",
+      "json": false
+    }
+  ]
+}

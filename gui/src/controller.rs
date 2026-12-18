@@ -2860,6 +2860,7 @@ impl AppController {
                 bin_path,
                 source,
                 extract_error,
+                error,
             } => {
                 self.checking_backend = false;
                 self.backend_ok = available;
@@ -2880,6 +2881,8 @@ impl AppController {
                             )
                             .into(),
                         );
+                    } else if let Some(ref err) = error {
+                        state.set_banner_text(err.clone().into());
                     } else {
                         let msg = if cfg!(windows) {
                             "Backend binary (cloudrig.exe) not found next to GUI or on PATH. Retry to repair."
@@ -2901,6 +2904,15 @@ impl AppController {
                 let startup_msg = if let Some(ref err) = extract_error {
                     format!(
                         "CloudRig {} started (provider={}, backend=extract_failed, source={}, bin={}, error={}) - check permissions, disk space, or antivirus exclusions for %LOCALAPPDATA%\\CloudRig\\bin",
+                        APP_VERSION,
+                        self.provider.short_label(),
+                        source.as_str(),
+                        self.backend_bin_path,
+                        err
+                    )
+                } else if let Some(ref err) = error {
+                    format!(
+                        "CloudRig {} started (provider={}, backend=incompatible, source={}, bin={}): {}",
                         APP_VERSION,
                         self.provider.short_label(),
                         source.as_str(),
@@ -11738,6 +11750,10 @@ if [ "$1" = "--version" ]; then
     echo "cloudrig test"
     exit 0
 fi
+if [ "$1" = "--contract" ]; then
+    echo '{{"events_version":7,"commands":[]}}'
+    exit 0
+fi
 if [ ! -d "{slots}" ]; then
     exit 0
 fi
@@ -11791,6 +11807,7 @@ exit 0
                 let script = format!(
                     "@echo off\r\n\
 if \"%1\"==\"--version\" (echo cloudrig test & exit /b 0)\r\n\
+if \"%1\"==\"--contract\" (echo {{\"events_version\":7,\"commands\":[]}} & exit /b 0)\r\n\
 if not exist \"{slots}\" exit /b 0\r\n\
 set /a _n=0\r\n\
 :pick_slot\r\n\
@@ -15720,6 +15737,44 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn backend_checked_contract_mismatch_sets_backend_ok_false_and_shows_banner() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            ctrl.backend_ok = true;
+            state.set_backend_ok(true);
+            ctrl.cloud_syncing = true;
+            state.set_cloud_syncing(true);
+
+            let mismatch = "Incompatible cloudrig CLI binary (/usr/local/bin/cloudrig): events_version=99 does not match GUI expected events_version=7. Rebuild or reinstall matching CLI and GUI binaries.";
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::BackendChecked {
+                    available: false,
+                    bin_path: "/usr/local/bin/cloudrig".into(),
+                    source: crate::state::BackendSource::PathLookup,
+                    extract_error: None,
+                    error: Some(mismatch.into()),
+                },
+            );
+
+            assert!(!ctrl.backend_ok);
+            assert!(!state.get_backend_ok());
+            assert!(!ctrl.cloud_syncing);
+            assert!(!state.get_cloud_syncing());
+            assert!(!state.get_banner_ok());
+            assert!(
+                state
+                    .get_banner_text()
+                    .as_str()
+                    .contains("events_version=99"),
+                "banner should show explicit mismatch error, got: {}",
+                state.get_banner_text()
+            );
+        });
+    }
+
+    #[test]
     fn streaming_presets_stage_dirty_without_quick_save_and_save_together() {
         run_on_slint_thread(|ui| {
             let mut initial = new_test_controller();
@@ -19190,6 +19245,7 @@ exit /b 0\r\n",
                     bin_path: String::new(),
                     source: crate::state::BackendSource::PathLookup,
                     extract_error: None,
+                    error: None,
                 })
                 .unwrap();
             ctrl.poll_events(&ui);
@@ -19212,6 +19268,7 @@ exit /b 0\r\n",
                     bin_path: "/fake/cloudrig".into(),
                     source: crate::state::BackendSource::PathLookup,
                     extract_error: None,
+                    error: None,
                 })
                 .unwrap();
             ctrl.poll_events(&ui);
@@ -19949,6 +20006,7 @@ exit /b 0\r\n",
                 bin_path: "/missing/cloudrig".into(),
                 source: crate::state::BackendSource::PathLookup,
                 extract_error: None,
+                error: None,
             })
             .unwrap();
             ctrl.poll_events(&ui);
@@ -19987,6 +20045,7 @@ exit /b 0\r\n",
                 bin_path: "/repaired/cloudrig".into(),
                 source: crate::state::BackendSource::PathLookup,
                 extract_error: None,
+                error: None,
             })
             .unwrap();
             ctrl.poll_events(&ui);
@@ -20427,6 +20486,7 @@ exit /b 0\r\n",
                     bin_path: "C:\\Users\\test\\AppData\\Local\\CloudRig\\bin".into(),
                     source: crate::state::BackendSource::Embedded,
                     extract_error: Some(err_detail.into()),
+                    error: None,
                 },
             );
 
@@ -21130,6 +21190,7 @@ exit /b 0\r\n",
                 bin_path: "/tmp/cloudrig".into(),
                 source: crate::state::BackendSource::PathLookup,
                 extract_error: None,
+                error: None,
             })
             .unwrap();
             ctrl.poll_events(&ui);

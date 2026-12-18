@@ -1,0 +1,30 @@
+{
+  "provider": "gcp",
+  "project": "demo-proj",
+  "region": "asia-southeast1",
+  "all_ok": true,
+  "quotas": [
+    {
+      "metric": "GPUS_ALL_REGIONS",
+      "scope": "global",
+      "limit": 2,
+      "usage": 1,
+      "available": 1,
+      "ok": true,
+      "note": "Required \u003e= 1 for any GPU VM in any region"
+    },
+    {
+      "metric": "PREEMPTIBLE_NVIDIA_L4_GPUS",
+      "scope": "asia-southeast1",
+      "limit": 1,
+      "usage": 0,
+      "available": 1,
+      "ok": true,
+      "note": "Spot L4 (g2-standard-*)"
+    }
+  ],
+  "console_url": "https://console.cloud.google.com/iam-admin/quotas?project=demo-proj",
+  "warnings": [
+    "Sample quota note"
+  ]
+}
