@@ -682,7 +682,7 @@ func TestOpenWithMoonlightUsesPerVMTailscaleHostname(t *testing.T) {
 		"GAME_AUTO_STOP_ON_EXIT": "0",
 	}}
 	out, _ := newTestOut()
-	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm2", streamingTarget{VMName: "vm2", TailscaleHost: "cloudrig-box-vm2", ExternalIP: "34.1.2.2"}, false, nil, nil, deps)
+	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm2", streamingTarget{VMName: "vm2", TailscaleHost: "cloudrig-box-vm2", ExternalIP: "34.1.2.2"}, false, 0, nil, nil, nil, deps)
 	if rc != 0 {
 		t.Fatalf("openWithMoonlight rc=%d, want 0", rc)
 	}
@@ -720,7 +720,7 @@ func TestOpenWithMoonlightSkipsDefaultTailscaleForSecondaryVM(t *testing.T) {
 		"GAME_AUTO_STOP_ON_EXIT": "0",
 	}}
 	out, stderr := newTestOut()
-	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm-2", streamingTarget{IsDefault: false, ExternalIP: "34.124.88.19"}, false, nil, nil, deps)
+	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm-2", streamingTarget{IsDefault: false, ExternalIP: "34.124.88.19"}, false, 0, nil, nil, nil, deps)
 	if rc != 0 {
 		t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
 	}
@@ -928,11 +928,13 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 			"GCP VM cloudrig",
 			streamingTarget{IsDefault: true, ExternalIP: "34.1.2.3"},
 			true,
+			0,
 			nil,
 			func(ctx context.Context) error {
 				stopCalled = true
 				return nil
 			},
+			nil,
 			deps,
 		)
 		if rc != 0 {
@@ -977,11 +979,13 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 			"AWS EC2 VM",
 			streamingTarget{IsDefault: true, ExternalIP: "54.1.2.3"},
 			false,
+			0,
 			nil,
 			func(ctx context.Context) error {
 				stopCalled = true
 				return nil
 			},
+			nil,
 			deps,
 		)
 		if rc != 0 {
@@ -1029,7 +1033,7 @@ func TestOpenWithMoonlightSecondaryVMNeverUsesDefaultTailscaleHost(t *testing.T)
 			IsDefault:  false,
 			VMName:     "secondary-vm",
 			ExternalIP: "34.124.99.88",
-		}, false, nil, nil, deps)
+		}, false, 0, nil, nil, nil, deps)
 		if rc != 0 {
 			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
 		}
@@ -1065,7 +1069,7 @@ func TestOpenWithMoonlightSecondaryVMNeverUsesDefaultTailscaleHost(t *testing.T)
 			IsDefault:  false,
 			VMName:     "secondary-vm",
 			ExternalIP: "34.124.99.88",
-		}, false, nil, nil, deps)
+		}, false, 0, nil, nil, nil, deps)
 		if rc != 0 {
 			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
 		}
@@ -1099,12 +1103,74 @@ func TestOpenWithMoonlightSecondaryVMNeverUsesDefaultTailscaleHost(t *testing.T)
 			VMName:        "secondary-vm",
 			TailscaleHost: "override-sec-ts",
 			ExternalIP:    "54.200.1.2",
-		}, false, nil, nil, deps)
+		}, false, 0, nil, nil, nil, deps)
 		if rc != 0 {
 			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
 		}
 		if launchedTarget != "100.64.0.88" {
 			t.Fatalf("launchedTarget = %q, want 100.64.0.88", launchedTarget)
+		}
+	})
+}
+
+func TestOpenSessionEmitsSessionLiveNDJSONEventAndPreservesCLIOutput(t *testing.T) {
+	t.Run("json mode emits session-live before waiting on moonlight", func(t *testing.T) {
+		out, stderr := newTestOut()
+		fakeNow := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		sawSessionLiveBeforeWait := false
+
+		rc := runOpenSession(context.Background(), out, openSessionConfig{
+			VMLabel:            "GCP VM cloudrig",
+			FallbackIP:         "34.87.1.2",
+			StartedVM:          true,
+			TailscaleHost:      "cloudrig-ts",
+			TailscaleKey:       "tskey-auth-123",
+			AutoStop:           true,
+			MinSessionDuration: 5 * time.Second,
+			Now:                func() time.Time { return fakeNow },
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.84.12.9" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+			LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+				for _, ev := range parseEvents(t, stderr) {
+					if ev.Type == "step" && ev.ID == "session-live" && ev.State == "running" && strings.Contains(ev.Text, "100.84.12.9") {
+						sawSessionLiveBeforeWait = true
+					}
+				}
+				fakeNow = fakeNow.Add(25 * time.Minute)
+				return nil
+			},
+			StopVM: func(ctx context.Context) error { return nil },
+		})
+
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		if !sawSessionLiveBeforeWait {
+			t.Fatalf("expected session-live NDJSON step event before Moonlight blocks, got: %s", stderr.String())
+		}
+	})
+
+	t.Run("non-json cli mode does not emit duplicate session-live step", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: buf, JSON: false}
+		fakeNow := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+		rc := runOpenSession(context.Background(), out, openSessionConfig{
+			VMLabel:            "GCP VM cloudrig",
+			FallbackIP:         "34.87.1.2",
+			StartedVM:          false,
+			AutoStop:           false,
+			Now:                func() time.Time { return fakeNow },
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.84.12.9" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+			LaunchMoonlight:    func(ctx context.Context, target string, waitForExit bool) error { return nil },
+		})
+
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if strings.Contains(buf.String(), "Moonlight streaming to") {
+			t.Fatalf("expected non-JSON CLI mode to omit duplicate session-live line, got: %s", buf.String())
 		}
 	})
 }

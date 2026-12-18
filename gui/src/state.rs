@@ -282,6 +282,8 @@ pub struct CloudVmInfo {
     #[serde(default)]
     pub gpu_type: String,
     #[serde(default)]
+    pub gpu_count: u32,
+    #[serde(default)]
     pub external_ip: String,
     #[serde(default)]
     pub spot: bool,
@@ -323,10 +325,16 @@ pub struct GcpDiskInfo {
     pub status: String,
     #[serde(default)]
     pub in_use: bool,
+    #[serde(default)]
+    pub attached_to: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GcpDiscovery {
+    #[serde(default)]
+    pub sync_status: String,
+    #[serde(default)]
+    pub fatal_error: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub zones: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -343,8 +351,16 @@ pub struct GcpDiscovery {
     pub schedules: Vec<ScheduleInfo>,
     #[serde(default)]
     pub usd_to_myr: f64,
+    #[serde(default)]
+    pub fx_fallback: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub warnings: Vec<String>,
+}
+
+impl GcpDiscovery {
+    pub fn effective_sync_status(&self) -> &'static str {
+        normalize_discovery_sync_status(&self.sync_status, &self.fatal_error, &self.warnings)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -375,10 +391,16 @@ pub struct AwsDiskInfo {
     pub r#type: String,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub attached_to: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AwsDiscovery {
+    #[serde(default)]
+    pub sync_status: String,
+    #[serde(default)]
+    pub fatal_error: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub regions: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -391,8 +413,37 @@ pub struct AwsDiscovery {
     pub snapshots: Vec<SnapshotInfo>,
     #[serde(default)]
     pub usd_to_myr: f64,
+    #[serde(default)]
+    pub fx_fallback: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub warnings: Vec<String>,
+}
+
+impl AwsDiscovery {
+    pub fn effective_sync_status(&self) -> &'static str {
+        normalize_discovery_sync_status(&self.sync_status, &self.fatal_error, &self.warnings)
+    }
+}
+
+fn normalize_discovery_sync_status(
+    sync_status: &str,
+    fatal_error: &str,
+    warnings: &[String],
+) -> &'static str {
+    match sync_status.trim().to_ascii_lowercase().as_str() {
+        "failed" | "error" => "failed",
+        "partial" => "partial",
+        "ok" => "ok",
+        _ => {
+            if !fatal_error.trim().is_empty() {
+                "failed"
+            } else if !warnings.is_empty() {
+                "partial"
+            } else {
+                "ok"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -442,7 +493,42 @@ pub struct AwsSpendReport {
     #[serde(default)]
     pub fx_rate: f64,
     #[serde(default)]
+    pub fx_fallback: bool,
+    #[serde(default)]
     pub available: bool,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub console_url: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GcpSpendReport {
+    #[serde(default)]
+    pub period_start: String,
+    #[serde(default)]
+    pub period_end: String,
+    #[serde(default)]
+    pub total_usd: f64,
+    #[serde(default)]
+    pub total_myr: f64,
+    #[serde(default)]
+    pub compute_usd: f64,
+    #[serde(default)]
+    pub storage_usd: f64,
+    #[serde(default)]
+    pub monthly_storage_burn_usd: f64,
+    #[serde(default)]
+    pub fx_rate: f64,
+    #[serde(default)]
+    pub fx_fallback: bool,
+    #[serde(default)]
+    pub available: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub estimated: bool,
+    #[serde(default)]
+    pub session_count: i32,
     #[serde(default)]
     pub note: String,
     #[serde(default)]
@@ -560,11 +646,97 @@ pub struct NdjsonEvent {
     pub state: String,
     #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub hint: String,
+    #[serde(default)]
+    pub recovery: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPhase {
+    Idle,
+    Booting,
+    Streaming,
+    Stopping,
+}
+
+impl SessionPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionPhase::Idle => "",
+            SessionPhase::Booting => "booting",
+            SessionPhase::Streaming => "streaming",
+            SessionPhase::Stopping => "stopping",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorRecovery {
-    SpotStockout { exhausted_zones: Vec<String> },
+    SpotStockout {
+        exhausted_zones: Vec<String>,
+    },
+    QuotaExceeded,
+    TailscaleAuthKey,
+    MoonlightMissing,
+    BootTimeout,
+    CloudPermissionDenied,
+    WingetInstallFailed {
+        winget_id: String,
+        tool_name: String,
+        force_reinstall: bool,
+        winget_missing: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardCopyKind {
+    FullLogs,
+    SingleLine,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StructuredError {
+    pub message: String,
+    pub code: Option<String>,
+    pub category: Option<String>,
+    pub hint: Option<String>,
+    pub recovery: Option<ErrorRecovery>,
+}
+
+impl StructuredError {
+    pub fn from_message(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_hint(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            hint: Some(hint.into()),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<String> for StructuredError {
+    fn from(message: String) -> Self {
+        Self::from_message(message)
+    }
+}
+
+impl From<&str> for StructuredError {
+    fn from(message: &str) -> Self {
+        Self::from_message(message)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -585,7 +757,6 @@ impl BackendSource {
         }
     }
 }
-
 #[derive(Debug)]
 pub enum BackendEvent {
     BackendChecked {
@@ -595,6 +766,7 @@ pub enum BackendEvent {
         extract_error: Option<String>,
     },
     ClipboardCopied {
+        kind: ClipboardCopyKind,
         ok: bool,
         line_count: usize,
         error: Option<String>,
@@ -623,7 +795,7 @@ pub enum BackendEvent {
         provider: Provider,
         generation: u64,
         target_generation: u64,
-        error: String,
+        error: StructuredError,
     },
     OwnStatusLoaded(OwnStatus),
     OwnStatusError(String),
@@ -632,6 +804,26 @@ pub enum BackendEvent {
         id: String,
         state: String,
         text: String,
+    },
+    SessionStageEvent {
+        session_id: u64,
+        id: String,
+        state: String,
+        text: String,
+    },
+    SessionPhaseChanged {
+        session_id: u64,
+        phase: SessionPhase,
+        target: Option<String>,
+        text: String,
+    },
+    SessionFinished {
+        session_id: u64,
+        ok: bool,
+        cancelled: bool,
+        message: String,
+        error_hint: Option<String>,
+        error_recovery: Option<ErrorRecovery>,
     },
     DepsLoaded(Vec<DepStatus>),
     DepsError(String),
@@ -644,14 +836,14 @@ pub enum BackendEvent {
         status: PairingStatus,
     },
     BootstrapLoaded(BootstrapStatus),
-    BootstrapError(String),
+    BootstrapError(StructuredError),
     GcpDiscovered {
         generation: u64,
         discovery: GcpDiscovery,
     },
     GcpDiscoverError {
         generation: u64,
-        error: String,
+        error: StructuredError,
     },
     AwsDiscovered {
         generation: u64,
@@ -659,7 +851,7 @@ pub enum BackendEvent {
     },
     AwsDiscoverError {
         generation: u64,
-        error: String,
+        error: StructuredError,
     },
     QuotaLoaded {
         provider: Provider,
@@ -669,12 +861,14 @@ pub enum BackendEvent {
     QuotaError {
         provider: Provider,
         generation: u64,
-        error: String,
+        error: StructuredError,
     },
     AwsSpendLoaded(AwsSpendReport),
-    AwsSpendError(String),
+    AwsSpendError(StructuredError),
+    GcpSpendLoaded(GcpSpendReport),
+    GcpSpendError(String),
     LatencyLoaded(LatencyReport),
-    LatencyError(String),
+    LatencyError(StructuredError),
     CredentialsTested {
         provider: Provider,
         ok: bool,
@@ -698,6 +892,7 @@ pub enum BackendEvent {
         restart_exe: Option<PathBuf>,
     },
     DepInstallProgress {
+        action_id: u64,
         tool_name: String,
         percent: u8,
         stage: String,
@@ -720,8 +915,7 @@ pub enum BackendEvent {
         ok: bool,
         cancelled: bool,
         message: String,
-        error_hint: Option<String>,
-        error_recovery: Option<ErrorRecovery>,
+        error: Option<StructuredError>,
     },
 }
 
@@ -822,6 +1016,55 @@ mod tests {
     }
 
     #[test]
+    fn deserializes_shared_aws_quota_report_fixture() {
+        let raw = include_str!("../../testdata/fixtures/aws_quota_report.json");
+        let rep: QuotaReport =
+            serde_json::from_str(raw).expect("aws_quota_report.json should deserialize");
+
+        assert!(rep.all_ok);
+        assert_eq!(
+            rep.console_url,
+            "https://ap-southeast-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF"
+        );
+        assert_eq!(rep.quotas.len(), 2);
+        assert_eq!(rep.quotas[0].code, "L-3819A6DF");
+        assert_eq!(rep.quotas[0].name, "All G and VT Spot Instance Requests");
+        assert!(rep.quotas[0].scope.is_empty());
+        assert!((rep.quotas[0].limit - 4.0).abs() < 1e-9);
+        assert_eq!(rep.quotas[0].unit, "vCPU");
+        assert!(rep.quotas[0].ok);
+
+        assert_eq!(rep.quotas[1].code, "L-DB2E81BA");
+        assert_eq!(rep.quotas[1].name, "Running On-Demand G and VT instances");
+        assert!(rep.quotas[1].scope.is_empty());
+        assert!((rep.quotas[1].limit - 0.0).abs() < 1e-9);
+        assert_eq!(rep.quotas[1].unit, "vCPU");
+        assert!(!rep.quotas[1].ok);
+    }
+
+    #[test]
+    fn deserializes_shared_bootstrap_status_failed_fixture() {
+        let raw = include_str!("../../testdata/fixtures/bootstrap_status_failed.json");
+        let bs: BootstrapStatus =
+            serde_json::from_str(raw).expect("bootstrap_status_failed.json should deserialize");
+
+        assert!(!bs.ready);
+        assert!(bs.failed);
+        assert_eq!(bs.last_lines.len(), 2);
+        assert!(bs.last_lines[1].contains("Bootstrap failed"));
+    }
+
+    #[test]
+    fn bootstrap_status_defaults_failed_to_false_when_omitted() {
+        let raw = r#"{"ready":true,"lines":["[cloudrig] Bootstrap complete"]}"#;
+        let bs: BootstrapStatus =
+            serde_json::from_str(raw).expect("legacy BootstrapStatus JSON should deserialize");
+        assert!(bs.ready);
+        assert!(!bs.failed);
+        assert_eq!(bs.last_lines, vec!["[cloudrig] Bootstrap complete"]);
+    }
+
+    #[test]
     fn deserializes_shared_ndjson_events_fixture() {
         let raw = include_str!("../../testdata/fixtures/ndjson_events.jsonl");
         let events: Vec<NdjsonEvent> = raw
@@ -837,7 +1080,13 @@ mod tests {
         assert_eq!(events[1].t, "step");
         assert_eq!(events[1].state, "ok");
         assert_eq!(events[2].t, "warn");
+        assert_eq!(events[2].code, "GPU_QUOTA_EXCEEDED");
+        assert_eq!(events[2].category, "quota");
+        assert!(events[2].hint.contains("Check Live GPU Quotas"));
+        assert_eq!(events[2].recovery, "check_quota");
         assert_eq!(events[3].t, "error");
+        assert!(events[3].code.is_empty());
+        assert!(events[3].hint.is_empty());
         assert_eq!(events[4].t, "end");
     }
 
@@ -928,6 +1177,32 @@ mod tests {
         assert_eq!(Provider::from_env("GCP"), Provider::Gcp);
         assert_eq!(Provider::from_env(""), Provider::Gcp);
         assert_eq!(Provider::from_env("azure"), Provider::Gcp);
+    }
+
+    #[test]
+    fn discovery_sync_status_defaults_cleanly_for_legacy_and_typed_json() {
+        let legacy_gcp: GcpDiscovery =
+            serde_json::from_str(r#"{"zones":["asia-southeast1-a"],"warnings":[]}"#)
+                .expect("legacy GCP JSON without sync_status should deserialize");
+        assert_eq!(legacy_gcp.effective_sync_status(), "ok");
+
+        let legacy_warn_gcp: GcpDiscovery =
+            serde_json::from_str(r#"{"warnings":["live pricing: 403"]}"#)
+                .expect("legacy GCP JSON with warnings should deserialize");
+        assert_eq!(legacy_warn_gcp.effective_sync_status(), "partial");
+
+        let failed_gcp: GcpDiscovery = serde_json::from_str(
+            r#"{"sync_status":"failed","fatal_error":"oauth2: token expired"}"#,
+        )
+        .expect("typed failed GCP JSON should deserialize");
+        assert_eq!(failed_gcp.effective_sync_status(), "failed");
+        assert_eq!(failed_gcp.fatal_error, "oauth2: token expired");
+
+        let partial_aws: AwsDiscovery = serde_json::from_str(
+            r#"{"sync_status":"partial","warnings":["instances: AccessDenied"]}"#,
+        )
+        .expect("typed partial AWS JSON should deserialize");
+        assert_eq!(partial_aws.effective_sync_status(), "partial");
     }
 
     #[test]
