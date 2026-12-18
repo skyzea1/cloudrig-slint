@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 const REDACTED: &str = "[REDACTED]";
@@ -59,16 +60,33 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn is_secret_config_key(key: &str) -> bool {
-    let up = key.to_ascii_uppercase();
-    matches!(
-        up.as_str(),
-        "SUNSHINE_PASS" | "WIN_PASSWORD" | "TAILSCALE_AUTH_KEY" | "GITHUB_TOKEN"
-    ) || up.contains("TOKEN")
-        || up.contains("PASS")
-        || up.contains("SECRET")
-        || up.contains("AUTH_KEY")
-        || up.contains("API_KEY")
+    let bytes = key.as_bytes();
+    contains_ascii_ignore_case(bytes, b"TOKEN")
+        || contains_ascii_ignore_case(bytes, b"PASS")
+        || contains_ascii_ignore_case(bytes, b"SECRET")
+        || contains_ascii_ignore_case(bytes, b"AUTH_KEY")
+        || contains_ascii_ignore_case(bytes, b"API_KEY")
+}
+
+pub fn collect_secret_values(config: &BTreeMap<String, String>) -> Vec<String> {
+    let mut secret_vals: Vec<&str> = config
+        .iter()
+        .filter(|(k, v)| is_secret_config_key(k) && !v.trim().is_empty())
+        .map(|(_, v)| v.as_str())
+        .collect();
+    secret_vals.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secret_vals.dedup();
+    secret_vals.into_iter().map(str::to_string).collect()
 }
 
 fn is_pem_label_byte(b: u8) -> bool {
@@ -248,23 +266,25 @@ fn match_aws_access_key_id(bytes: &[u8], start: usize) -> Option<usize> {
 /// patterns (GCP PEM keys, `"private_key"` JSON fields, AWS credentials, Bearer
 /// and `ya29.` OAuth2 tokens, GitHub/Tailscale token prefixes, CLI secret flags,
 /// and secret environment assignments).
+#[cfg(test)]
 pub fn redact_secrets(input: &str, config: &BTreeMap<String, String>) -> String {
+    let secret_values = collect_secret_values(config);
+    redact_secrets_with_values(input, &secret_values)
+}
+
+/// Masks precomputed active secret values (expected longest-first) and all known
+/// secret patterns without rescanning the full config map or cloning inputs that
+/// contain no active secret match.
+pub fn redact_secrets_with_values(input: &str, secret_values: &[String]) -> String {
     // 0. Scrub active secret values from configuration (longest-first).
-    let mut scrubbed = input.to_string();
-    let mut secret_vals: Vec<&str> = config
-        .iter()
-        .filter(|(k, v)| is_secret_config_key(k) && !v.trim().is_empty())
-        .map(|(_, v)| v.as_str())
-        .collect();
-    secret_vals.sort_by_key(|a| std::cmp::Reverse(a.len()));
-    secret_vals.dedup();
-    for secret in secret_vals {
-        if scrubbed.contains(secret) {
-            scrubbed = scrubbed.replace(secret, REDACTED);
+    let mut scrubbed = Cow::Borrowed(input);
+    for secret in secret_values {
+        if !secret.is_empty() && scrubbed.contains(secret.as_str()) {
+            scrubbed = Cow::Owned(scrubbed.replace(secret.as_str(), REDACTED));
         }
     }
 
-    let input = scrubbed.as_str();
+    let input = scrubbed.as_ref();
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
@@ -501,5 +521,61 @@ mod tests {
         let input = "status — --—notflag and ghp_Tok123 — ok";
         let got = redact_secrets(input, &empty_cfg);
         assert_eq!(got, "status — --—notflag and [REDACTED] — ok");
+    }
+
+    #[test]
+    fn is_secret_config_key_matches_case_insensitively() {
+        for key in [
+            "SUNSHINE_PASS",
+            "sunshine_pass",
+            "Win_Password",
+            "TAILSCALE_AUTH_KEY",
+            "tailscale_auth_key",
+            "GITHUB_TOKEN",
+            "github_token",
+            "CUSTOM_SECRET_VAL",
+            "my_api_key_v2",
+            "pass",
+            "Token",
+        ] {
+            assert!(
+                is_secret_config_key(key),
+                "expected {key} to be recognized as a secret key"
+            );
+        }
+
+        for key in [
+            "",
+            "GCP_PROJECT",
+            "AWS_REGION",
+            "VM_NAME",
+            "UI_TOAST_TIMEOUT_SEC",
+            "TOK",
+            "KEY",
+            "AUTH",
+        ] {
+            assert!(
+                !is_secret_config_key(key),
+                "expected {key} not to be recognized as a secret key"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_secret_values_sorts_longest_first_and_deduplicates() {
+        let mut config = BTreeMap::new();
+        config.insert("SUNSHINE_PASS".into(), "short1".into());
+        config.insert("WIN_PASSWORD".into(), "short1_extended".into());
+        config.insert("CUSTOM_PASS_A".into(), "dupVal".into());
+        config.insert("CUSTOM_PASS_B".into(), "other6".into());
+        config.insert("CUSTOM_PASS_C".into(), "dupVal".into());
+        config.insert("EMPTY_TOKEN".into(), "   ".into());
+        config.insert("GCP_PROJECT".into(), "not-a-secret".into());
+
+        let values = collect_secret_values(&config);
+        assert_eq!(
+            values,
+            vec!["short1_extended", "dupVal", "other6", "short1"]
+        );
     }
 }

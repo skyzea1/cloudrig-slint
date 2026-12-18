@@ -197,27 +197,34 @@ component FocusRing inherits Rectangle {
 
 export component ActionButton inherits Rectangle {
     in property <string> text;
-    in property <string> accessible-name: root.text;
-    in property <string> variant: "secondary"; // "primary" | "success" | "danger" | "secondary" | "ghost"
+    in property <string> accessible-name: root.display-text;
+    in property <string> variant: "secondary"; // "primary" | "success" | "warning" | "danger" | "secondary" | "ghost"
     in property <bool> enabled: true;
+    in property <bool> loading: false;
+    in property <string> loading-text: "Working...";
     in property <bool> compact: false;
     out property <bool> has-hover: ta.has-hover;
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
 
+    property <bool> is-interactive: root.enabled && !root.loading;
+    property <string> display-text: root.loading
+        ? (root.loading-text != "" ? root.loading-text : root.text)
+        : root.text;
+
     forward-focus: fs;
 
     public function focus-button() {
-        if (root.enabled) {
+        if (root.is-interactive) {
             fs.focus();
         }
     }
 
     accessible-role: button;
     accessible-label: root.accessible-name;
-    accessible-enabled: root.enabled;
+    accessible-enabled: root.is-interactive;
     accessible-action-default => {
-        if (root.enabled) {
+        if (root.is-interactive) {
             root.clicked();
         }
     }
@@ -225,6 +232,7 @@ export component ActionButton inherits Rectangle {
     property <color> base-bg:
         root.variant == "success" ? Theme.accent-green
         : root.variant == "primary" ? Theme.accent-sky
+        : root.variant == "warning" ? Theme.accent-amber-soft
         : root.variant == "danger" ? Theme.accent-red-soft
         : root.variant == "outline" ? transparent
         : root.variant == "ghost" ? transparent
@@ -233,6 +241,7 @@ export component ActionButton inherits Rectangle {
     property <color> hover-bg:
         root.variant == "success" ? #4ADE80
         : root.variant == "primary" ? #7DD3FC
+        : root.variant == "warning" ? Theme.accent-amber-soft.brighter(0.2)
         : root.variant == "danger" ? Theme.danger-hover-bg
         : root.variant == "outline" ? Theme.accent-sky-soft
         : root.variant == "ghost" ? Theme.bg-hover
@@ -241,6 +250,7 @@ export component ActionButton inherits Rectangle {
     property <color> border-col:
         root.variant == "success" ? Theme.accent-green
         : root.variant == "primary" ? Theme.accent-sky
+        : root.variant == "warning" ? Theme.accent-amber
         : root.variant == "danger" ? Theme.accent-red
         : root.variant == "outline" ? Theme.accent-sky
         : root.variant == "ghost" ? transparent
@@ -248,29 +258,31 @@ export component ActionButton inherits Rectangle {
 
     property <color> label-col:
         (root.variant == "success" || root.variant == "primary") ? Theme.text-on-accent
+        : root.variant == "warning" ? Theme.accent-amber
         : root.variant == "danger" ? Theme.accent-red
         : root.variant == "outline" ? Theme.accent-sky
         : Theme.text-primary;
 
-    background: !root.enabled ? Theme.bg-input
+    background: root.loading ? root.base-bg
+        : !root.enabled ? Theme.bg-input
         : ta.pressed ? root.base-bg.darker(0.15)
         : ta.has-hover ? root.hover-bg
         : root.base-bg;
-    border-color: !root.enabled ? Theme.border-subtle : root.border-col;
+    border-color: root.loading ? root.border-col : (!root.enabled ? Theme.border-subtle : root.border-col);
     border-width: root.variant == "ghost" ? 0px : 1px;
     min-height: root.compact ? 32px : 36px;
     vertical-stretch: 0;
     border-radius: Theme.radius-sm;
-    opacity: root.enabled ? 1.0 : 0.48;
+    opacity: root.loading ? 0.92 : (root.enabled ? 1.0 : 0.48);
 
     animate background { duration: 150ms; easing: ease-out; }
 
     fs := FocusScope {
         x: 0px;
         width: 0px;
-        enabled: root.enabled;
+        enabled: root.is-interactive;
         key-pressed(event) => {
-            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+            if (root.is-interactive && (event.text == Key.Return || event.text == Key.Space)) {
                 root.clicked();
                 return accept;
             }
@@ -279,12 +291,12 @@ export component ActionButton inherits Rectangle {
     }
 
     FocusRing {
-        active: fs.has-focus && root.enabled;
+        active: fs.has-focus && root.is-interactive;
         radius: root.border-radius;
     }
     ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
+        enabled: root.is-interactive;
+        mouse-cursor: root.is-interactive ? pointer : default;
         clicked => { root.clicked(); }
     }
 
@@ -293,14 +305,24 @@ export component ActionButton inherits Rectangle {
         padding-right: root.compact ? 11px : 14px;
         padding-top: root.compact ? 4px : 6px;
         padding-bottom: root.compact ? 4px : 6px;
+        spacing: 6px;
         alignment: center;
+
+        if root.loading : Text {
+            accessible-role: none;
+            text: "↻";
+            color: root.label-col;
+            font-size: root.compact ? Theme.font-xs : Theme.font-sm;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
 
         Text {
             accessible-role: none;
-            text: root.text;
-            color: !root.enabled ? Theme.text-muted : root.label-col;
+            text: root.display-text;
+            color: root.loading ? root.label-col : (!root.enabled ? Theme.text-muted : root.label-col);
             font-size: root.compact ? Theme.font-xs : Theme.font-sm;
-            font-weight: (root.variant == "success" || root.variant == "primary" || root.variant == "danger") ? 700 : 600;
+            font-weight: (root.variant == "success" || root.variant == "primary" || root.variant == "warning" || root.variant == "danger") ? 700 : 600;
             vertical-alignment: center;
             horizontal-alignment: center;
         }
@@ -385,6 +407,7 @@ export component SegmentedOption inherits Rectangle {
 export component NavItem inherits Rectangle {
     in property <string> label;
     in property <string> badge: "";
+    in property <bool> badge-warn: false;
     in property <bool> active: false;
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
@@ -460,29 +483,35 @@ export component NavItem inherits Rectangle {
             horizontal-stretch: 1;
         }
 
-        if root.badge == "!" : VerticalLayout {
+        if root.badge != "" && (root.badge == "!" || root.badge-warn) : VerticalLayout {
             alignment: center;
             Rectangle {
-                width: 18px;
+                min-width: 18px;
                 height: 18px;
                 border-radius: 9px;
                 background: Theme.accent-amber-soft;
                 border-color: Theme.accent-amber;
                 border-width: 1px;
 
-                Text {
-                    accessible-role: none;
-                    text: "!";
-                    color: Theme.accent-amber;
-                    font-size: Theme.font-xs;
-                    font-weight: 800;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    padding-left: 5px;
+                    padding-right: 5px;
+                    alignment: center;
+
+                    Text {
+                        accessible-role: none;
+                        text: root.badge;
+                        color: Theme.accent-amber;
+                        font-size: Theme.font-xs;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
 
-        if root.badge != "" && root.badge != "!" : Text {
+        if root.badge != "" && root.badge != "!" && !root.badge-warn : Text {
             accessible-role: none;
             text: root.badge;
             color: Theme.accent-sky;
@@ -543,6 +572,7 @@ export component MetricTile inherits Rectangle {
 
 export component CalloutBanner inherits Rectangle {
     in property <string> message;
+    in property <string> code-label: "";
     in property <string> action-label: "";
     in property <string> secondary-action-label: "";
     in property <string> primary-action-label: "";
@@ -556,6 +586,8 @@ export component CalloutBanner inherits Rectangle {
     callback secondary-action-clicked();
     callback primary-action-clicked();
 
+    accessible-role: region;
+    accessible-label: root.code-label != "" ? "Error \{root.code-label}" : "Notice";
     vertical-stretch: 0;
     background: root.bg;
     border-color: root.accent;
@@ -563,32 +595,34 @@ export component CalloutBanner inherits Rectangle {
     border-radius: Theme.radius-md;
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        padding-top: 10px;
-        padding-bottom: 10px;
-        spacing: 12px;
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 14px;
         alignment: space-between;
 
         HorizontalLayout {
-            spacing: 10px;
+            spacing: 12px;
             horizontal-stretch: 1;
             alignment: start;
 
             if root.show-alert-icon : VerticalLayout {
                 alignment: center;
                 Rectangle {
-                    width: 20px;
-                    height: 20px;
-                    border-radius: 10px;
+                    accessible-role: none;
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 12px;
                     border-width: 1.5px;
                     border-color: root.accent;
                     background: transparent;
 
                     Text {
+                        accessible-role: none;
                         text: "!";
                         color: root.accent;
-                        font-size: Theme.font-xs;
+                        font-size: Theme.font-sm;
                         font-weight: 800;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -596,14 +630,28 @@ export component CalloutBanner inherits Rectangle {
                 }
             }
 
-            Text {
-                text: root.message;
-                color: root.text-color;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                wrap: word-wrap;
-                vertical-alignment: center;
+            VerticalLayout {
+                spacing: 3px;
+                alignment: center;
                 horizontal-stretch: 1;
+
+                if root.code-label != "" : Text {
+                    text: root.code-label;
+                    color: root.accent;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                    letter-spacing: 0.6px;
+                }
+
+                Text {
+                    text: root.message;
+                    color: root.text-color;
+                    font-size: Theme.font-sm;
+                    font-weight: 500;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
             }
         }
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
 )
 
@@ -19,6 +20,7 @@ type SpendReport struct {
 	TotalUSD    float64 `json:"total_usd"`
 	TotalMYR    float64 `json:"total_myr"`
 	FXRate      float64 `json:"fx_rate"`
+	FXFallback  bool    `json:"fx_fallback,omitempty"`
 	Available   bool    `json:"available"`
 	Note        string  `json:"note,omitempty"`
 	ConsoleURL  string  `json:"console_url"`
@@ -34,12 +36,13 @@ func GetMonthSpend(ctx context.Context, _ *config.Env) *SpendReport {
 		end = now.AddDate(0, 0, 2).Format("2006-01-02")
 	}
 
-	fxRate := fx.FetchUSDToMYR(ctx, nil)
+	fxRate, fxFallback := fx.FetchUSDToMYRWithStatus(ctx, nil)
 	rep := &SpendReport{
 		Provider:    "aws",
 		PeriodStart: start,
 		PeriodEnd:   end,
 		FXRate:      fxRate,
+		FXFallback:  fxFallback,
 		ConsoleURL:  "https://us-east-1.console.aws.amazon.com/costmanagement/home#/cost-explorer",
 	}
 
@@ -50,8 +53,13 @@ func GetMonthSpend(ctx context.Context, _ *config.Env) *SpendReport {
 		"--metrics", "UnblendedCost",
 	)
 	if err != nil {
+		d := formatAWSReportError(err)
 		rep.Available = false
-		rep.Note = "Cost Explorer unavailable (enable Cost Explorer in AWS Billing Console or grant ce:GetCostAndUsage): " + err.Error()
+		if d.Code == diag.CodeAWSCLIError {
+			rep.Note = "Cost Explorer unavailable (enable Cost Explorer in AWS Billing Console or grant ce:GetCostAndUsage): " + d.Summary
+		} else {
+			rep.Note = "Cost Explorer unavailable: " + diag.FormatReportLine(d)
+		}
 		return rep
 	}
 

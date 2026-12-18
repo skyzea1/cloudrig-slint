@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
+	"github.com/skyzea1/cloudrig-slint/internal/ledger"
 )
 
 const awsSpotCacheTTL = time.Hour
@@ -46,26 +48,33 @@ type VMInfo struct {
 
 // DiskInfo summarizes an existing EBS volume.
 type DiskInfo struct {
-	Name   string `json:"name"`
-	Zone   string `json:"zone,omitempty"`
-	SizeGB string `json:"size_gb"`
-	Type   string `json:"type"`
-	Status string `json:"status"`
+	Name       string `json:"name"`
+	Zone       string `json:"zone,omitempty"`
+	SizeGB     string `json:"size_gb"`
+	Type       string `json:"type"`
+	Status     string `json:"status"`
+	AttachedTo string `json:"attached_to,omitempty"`
 }
 
 // DiscoveryResult holds live AWS account metadata for GUI dropdown selectors.
 type DiscoveryResult struct {
-	Provider  string          `json:"provider"`
-	Regions   []string        `json:"regions"`
-	Presets   []MachineOption `json:"presets"`
-	Instances []VMInfo        `json:"instances"`
-	Disks     []DiskInfo      `json:"disks"`
-	Snapshots []SnapshotInfo  `json:"snapshots,omitempty"`
-	USDToMYR  float64         `json:"usd_to_myr,omitempty"`
-	Warnings  []string        `json:"warnings,omitempty"`
+	Provider   string          `json:"provider"`
+	SyncStatus string          `json:"sync_status"` // "ok" | "partial" | "failed"
+	FatalError string          `json:"fatal_error,omitempty"`
+	Regions    []string        `json:"regions"`
+	Presets    []MachineOption `json:"presets"`
+	Instances  []VMInfo        `json:"instances"`
+	Disks      []DiskInfo      `json:"disks"`
+	Snapshots  []SnapshotInfo  `json:"snapshots,omitempty"`
+	USDToMYR   float64         `json:"usd_to_myr,omitempty"`
+	FXFallback bool            `json:"fx_fallback,omitempty"`
+	Warnings   []string        `json:"warnings,omitempty"`
 }
 
-var fetchUSDToMYRFunc = fx.FetchUSDToMYR
+var (
+	fetchUSDToMYRFunc       func(context.Context, *http.Client) float64
+	fetchUSDToMYRStatusFunc = fx.FetchUSDToMYRWithStatus
+)
 
 // Discover fetches live AWS regions, dynamically offered GPU instance types,
 // live Spot prices, EC2 instances, and EBS volumes.
@@ -82,19 +91,26 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 
 	var (
 		fxRate      float64
+		fxFallback  bool
 		rawReg      []byte
 		regErr      error
 		livePresets []MachineOption
 		gpuWarnings []string
 		instances   []VMInfo
+		instErr     error
 		disks       []DiskInfo
+		volErr      error
 		snapshots   []SnapshotInfo
 		wg          sync.WaitGroup
 	)
 	wg.Add(6)
 	go func() {
 		defer wg.Done()
-		fxRate = fetchUSDToMYRFunc(ctx, nil)
+		if fetchUSDToMYRFunc != nil {
+			fxRate = fetchUSDToMYRFunc(ctx, nil)
+		} else {
+			fxRate, fxFallback = fetchUSDToMYRStatusFunc(ctx, nil)
+		}
 	}()
 	go func() {
 		defer wg.Done()
@@ -109,11 +125,11 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	}()
 	go func() {
 		defer wg.Done()
-		instances = listInstances(discoverCtx, region)
+		instances, instErr = listInstances(discoverCtx, region)
 	}()
 	go func() {
 		defer wg.Done()
-		disks = listVolumes(discoverCtx, region)
+		disks, volErr = listVolumes(discoverCtx, region)
 	}()
 	go func() {
 		defer wg.Done()
@@ -121,8 +137,11 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	}()
 	wg.Wait()
 	res.USDToMYR = fxRate
+	res.FXFallback = fxFallback
 
 	if regErr != nil {
+		res.SyncStatus = "failed"
+		res.FatalError = regErr.Error()
 		res.Warnings = append(res.Warnings, regErr.Error())
 		return res
 	}
@@ -150,18 +169,46 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	} else {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("no live GPU instance types discovered in AWS region %s", region))
 	}
-	res.Instances = instances
-	res.Disks = disks
+	if instErr != nil {
+		res.Warnings = append(res.Warnings, "instances: "+instErr.Error())
+	} else {
+		res.Instances = instances
+	}
+	if volErr != nil {
+		res.Warnings = append(res.Warnings, "volumes: "+volErr.Error())
+	} else {
+		res.Disks = disks
+	}
 	res.Snapshots = snapshots
+
+	if instErr != nil && volErr != nil && len(livePresets) == 0 {
+		res.SyncStatus = "failed"
+		res.FatalError = instErr.Error()
+	} else if instErr != nil || volErr != nil || len(res.Warnings) > 0 {
+		res.SyncStatus = "partial"
+	} else {
+		res.SyncStatus = "ok"
+	}
+
+	if len(disks) > 0 {
+		usages := make([]ledger.DiskUsage, 0, len(disks))
+		for _, d := range disks {
+			usages = append(usages, ledger.DiskUsage{
+				SizeGB:   ledger.ParseSizeGB(d.SizeGB),
+				DiskType: d.Type,
+			})
+		}
+		ledger.UpdateStorageBestEffort("aws", usages, nil, time.Now().UTC())
+	}
 
 	return res
 }
 
-func listInstances(ctx context.Context, region string) []VMInfo {
+func listInstances(ctx context.Context, region string) ([]VMInfo, error) {
 	raw, err := runAWSFunc(ctx, region, "ec2", "describe-instances",
 		"--filters", "Name=instance-state-name,Values=pending,running,stopping,stopped")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var iResp struct {
 		Reservations []struct {
@@ -180,8 +227,8 @@ func listInstances(ctx context.Context, region string) []VMInfo {
 			} `json:"Instances"`
 		} `json:"Reservations"`
 	}
-	if json.Unmarshal(raw, &iResp) != nil {
-		return nil
+	if err := json.Unmarshal(raw, &iResp); err != nil {
+		return nil, fmt.Errorf("parse describe-instances JSON: %w", err)
 	}
 	var out []VMInfo
 	for _, r := range iResp.Reservations {
@@ -203,13 +250,13 @@ func listInstances(ctx context.Context, region string) []VMInfo {
 			})
 		}
 	}
-	return out
+	return out, nil
 }
 
-func listVolumes(ctx context.Context, region string) []DiskInfo {
+func listVolumes(ctx context.Context, region string) ([]DiskInfo, error) {
 	raw, err := runAWSFunc(ctx, region, "ec2", "describe-volumes")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var vResp struct {
 		Volumes []struct {
@@ -218,22 +265,36 @@ func listVolumes(ctx context.Context, region string) []DiskInfo {
 			Size             int    `json:"Size"`
 			VolumeType       string `json:"VolumeType"`
 			State            string `json:"State"`
+			Attachments      []struct {
+				InstanceId string `json:"InstanceId"`
+				State      string `json:"State"`
+			} `json:"Attachments"`
 		} `json:"Volumes"`
 	}
-	if json.Unmarshal(raw, &vResp) != nil {
-		return nil
+	if err := json.Unmarshal(raw, &vResp); err != nil {
+		return nil, fmt.Errorf("parse describe-volumes JSON: %w", err)
 	}
 	out := make([]DiskInfo, 0, len(vResp.Volumes))
 	for _, v := range vResp.Volumes {
+		attachedTo := ""
+		for _, att := range v.Attachments {
+			id := strings.TrimSpace(att.InstanceId)
+			if id == "" || strings.EqualFold(strings.TrimSpace(att.State), "detached") {
+				continue
+			}
+			attachedTo = id
+			break
+		}
 		out = append(out, DiskInfo{
-			Name:   v.VolumeId,
-			Zone:   v.AvailabilityZone,
-			SizeGB: strconv.Itoa(v.Size),
-			Type:   v.VolumeType,
-			Status: v.State,
+			Name:       v.VolumeId,
+			Zone:       v.AvailabilityZone,
+			SizeGB:     strconv.Itoa(v.Size),
+			Type:       v.VolumeType,
+			Status:     v.State,
+			AttachedTo: attachedTo,
 		})
 	}
-	return out
+	return out, nil
 }
 
 func discoverLiveRegionGPUs(ctx context.Context, region string) ([]MachineOption, []string) {
