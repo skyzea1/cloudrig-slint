@@ -2,6 +2,19 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v1.0.6](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.6) — 2026-12-18
+
+### Wave 5: GitHub Actions Dependency Updates & Final Release Audit (#241, #242, #243, #244, #245)
+
+- **GitHub Actions Updates (Commit-SHA Pinned, Node.js 24 Compatible):**
+  - Bumped `actions/upload-artifact` from `v4.6.2` to `v7.0.2` (#241).
+  - Bumped `actions/attest-build-provenance` from `v2.4.0` to `v4.2.2` (#242).
+  - Bumped `softprops/action-gh-release` from `v2.6.2` to `v3.0.5` (#243).
+  - Bumped `actions/setup-go` from `v5.6.0` to `v7.1.0` (#244).
+  - Bumped `actions/checkout` from `v4.4.0` to `v7.0.1` (#245).
+- **Final Release Readiness Audit:**
+  - Verified documentation links (`README.md`, `docs/UI_STYLE_GUIDE.md`, `CHANGELOG.md`, `PROGRESS.md`), completed 143 / 143 backlog PR triage & consolidation, and validated signed Windows release automation.
+
 ## [v1.0.5](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.5) — 2026-12-18
 
 ### Wave 4B: Design System, Accessibility, Responsive Shell, Contract Golden Tests & UI Guardrails (#153, #158, #166, #196, #200, #209, #211, #216, #227, #228, #232, #233, #235, #236, #238)
