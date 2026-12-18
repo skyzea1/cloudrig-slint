@@ -277,12 +277,14 @@ export component SpendingTab inherits VerticalLayout {
                     }
                     if !vm.selected : ActionButton {
                         text: "Manage";
+                        accessible-name: "Manage \{vm.name}";
                         compact: true;
                         clicked => { AppLogic.select-active-vm(vm.name); }
                     }
 
                     if vm.running : ActionButton {
                         text: "Stop";
+                        accessible-name: "Stop \{vm.name}";
                         variant: "warning";
                         compact: true;
                         enabled: !AppState.vm-action-busy && AppState.backend-ok;

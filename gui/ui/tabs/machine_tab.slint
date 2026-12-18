@@ -563,7 +563,7 @@ export component MachineTab inherits VerticalLayout {
                     clicked => { AppLogic.test-latency(); }
                 }
                 ActionButton {
-                    text: "Refresh Catalog";
+                    text: "Sync Cloud";
                     compact: true;
                     enabled: !AppState.cloud-sync-busy && AppState.backend-ok;
                     loading: AppState.cloud-sync-busy;
@@ -783,8 +783,8 @@ export component MachineTab inherits VerticalLayout {
                 text: (AppState.gpu-filter-index != 0 || AppState.selected-gpu-type-index != 0)
                     ? "No GPUs match the selected GPU type or vendor filter in this zone/region. Switch GPU type to All GPUs or pick another region/zone."
                     : (AppState.provider-index == 0
-                        ? "No GPU catalog loaded yet. Add your GCP Service Account JSON in Config, then click Refresh Catalog."
-                        : "No GPU catalog loaded yet. Run `aws configure` in Config, then click Refresh Catalog.");
+                        ? "No GPU catalog loaded yet. Add your GCP Service Account JSON in Config, then click Sync Cloud."
+                        : "No GPU catalog loaded yet. Run `aws configure` in Config, then click Sync Cloud.");
                 color: Theme.text-muted;
                 font-size: Theme.font-sm;
                 wrap: word-wrap;
@@ -885,6 +885,7 @@ export component MachineTab inherits VerticalLayout {
                     }
                     if !preset.selected : ActionButton {
                         text: "Select";
+                        accessible-name: "Select \{preset.machine-type} (\{preset.gpu-label})";
                         compact: true;
                         enabled: !AppState.saving-config && !AppState.cloud-sync-busy;
                         clicked => { AppLogic.select-gpu-preset(preset.machine-type, preset.gpu-type); }
