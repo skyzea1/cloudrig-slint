@@ -1899,7 +1899,7 @@ fn spawn_aws_configure_cmd() -> Result<(), String> {
     );
     let cmd_path = crate::sysbin::resolve_system_binary("cmd.exe")
         .map_err(|e| format!("Could not resolve cmd.exe for `aws configure`: {e}"))?;
-    let mut cmd = build_aws_configure_cmd(&cmd_path, &aws_bin);
+    let mut cmd = build_aws_configure_command(&cmd_path, &aws_bin);
     cmd.spawn().map(|_| ()).map_err(|e| {
         format!(
             "Failed to launch terminal for `aws configure` ({}): {e}",
