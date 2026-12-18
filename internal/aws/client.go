@@ -23,6 +23,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 	"github.com/skyzea1/cloudrig-slint/internal/stream"
 	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
@@ -40,6 +41,9 @@ type CreateOptions struct {
 func IsCapacityError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if d, ok := diag.As(err); ok && d.Code == diag.CodeAWSSpotStockout {
+		return true
 	}
 	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "insufficientinstancecapacity") ||
@@ -301,11 +305,127 @@ func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) 
 func runAWSExec(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(redactAWSArgs(args), " "), strings.TrimSpace(string(out)), err)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errOut := strings.TrimSpace(stderr.String())
+		if errOut == "" {
+			errOut = strings.TrimSpace(stdout.String())
+		}
+		return nil, classifyAWSError(args, errOut, err)
 	}
-	return out, nil
+	return stdout.Bytes(), nil
+}
+
+func classifyAWSError(args []string, rawStderr string, cause error) *diag.DiagnosticError {
+	cmdDesc := strings.Join(redactAWSArgs(args), " ")
+	detail := strings.TrimSpace(rawStderr)
+	if detail == "" && cause != nil {
+		detail = cause.Error()
+	}
+	lower := strings.ToLower(detail)
+
+	switch {
+	case strings.Contains(detail, "ModuleNotFoundError: No module named 'awscli'") ||
+		(strings.Contains(lower, "traceback (most recent call last)") && strings.Contains(lower, "awscli")):
+		return diag.New(
+			diag.CodeAWSBrokenCLI,
+			"AWS CLI is broken (missing Python awscli module)",
+			"Install AWS CLI v2 from Config -> Tools & Updates.",
+			detail,
+			cause,
+		)
+	case strings.Contains(lower, "expiredtoken") || strings.Contains(lower, "expiredtokenexception"):
+		return diag.New(
+			diag.CodeAWSAuthExpired,
+			"AWS credentials have expired (ExpiredToken)",
+			"Refresh your AWS session credentials or run `aws configure` / `aws sso login`.",
+			detail,
+			cause,
+		)
+	case strings.Contains(lower, "invalidclienttokenid") ||
+		strings.Contains(lower, "unrecognizedclientexception") ||
+		strings.Contains(lower, "signaturedoesnotmatch"):
+		return diag.New(
+			diag.CodeAWSAuthInvalid,
+			"AWS access key or credentials are invalid (InvalidClientTokenId)",
+			"Verify your AWS Access Key ID and Secret Access Key via `aws configure`.",
+			detail,
+			cause,
+		)
+	case strings.Contains(lower, "accessdeniedexception") ||
+		strings.Contains(lower, "accessdenied") ||
+		strings.Contains(lower, "unauthorizedoperation"):
+		return diag.New(
+			diag.CodeAWSAccessDenied,
+			"AWS credentials lack required permissions (AccessDeniedException)",
+			"Grant the required EC2, Service Quotas, or Cost Explorer IAM permissions to your AWS user or role.",
+			detail,
+			cause,
+		)
+	case strings.Contains(lower, "vcpulimitexceeded"):
+		return diag.New(
+			diag.CodeAWSQuotaExceeded,
+			"AWS EC2 GPU vCPU quota exceeded (VcpuLimitExceeded)",
+			"Open Safety -> Check Live GPU Quotas to request a G/VT vCPU limit increase in AWS Service Quotas.",
+			detail,
+			cause,
+		)
+	case strings.Contains(lower, "optinrequired"):
+		return diag.New(
+			diag.CodeAWSOptInRequired,
+			"AWS account requires opt-in for this region or service (OptInRequired)",
+			"Enable this AWS region or accept the required service/Marketplace opt-in in the AWS Console.",
+			detail,
+			cause,
+		)
+	case strings.Contains(lower, "insufficientinstancecapacity") ||
+		strings.Contains(lower, "insufficient instance capacity") ||
+		strings.Contains(lower, "insufficientcapacity") ||
+		strings.Contains(lower, "spotmaxpricetoolow"):
+		return diag.New(
+			diag.CodeAWSSpotStockout,
+			"AWS Spot GPU capacity is temporarily exhausted (InsufficientInstanceCapacity)",
+			"Retry Spot or launch On-Demand.",
+			detail,
+			cause,
+		)
+	default:
+		firstLine := lastMeaningfulLine(detail)
+		summary := fmt.Sprintf("AWS CLI command failed (%s)", cmdDesc)
+		if firstLine != "" {
+			summary = fmt.Sprintf("AWS CLI command failed: %s", diag.SanitizeDetail(firstLine, 200))
+		}
+		return diag.New(
+			diag.CodeAWSCLIError,
+			summary,
+			"",
+			detail,
+			cause,
+		)
+	}
+}
+
+func lastMeaningfulLine(raw string) string {
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+func formatAWSReportError(err error) *diag.DiagnosticError {
+	if err == nil {
+		return nil
+	}
+	if d, ok := diag.As(err); ok {
+		return d
+	}
+	return classifyAWSError(nil, err.Error(), err)
 }
 
 func wrapEC2PowerShellUserData(script string) (string, error) {

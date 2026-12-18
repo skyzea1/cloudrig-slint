@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 )
 
 // QuotaItem describes a single AWS EC2 Service Quota entry.
@@ -97,14 +98,19 @@ func CheckGPUQuotas(ctx context.Context, env *config.Env) *QuotaReport {
 				"--quota-code", code,
 			)
 			if err != nil {
+				d := formatAWSReportError(err)
+				note := "Could not query (check AWS CLI auth & servicequotas:GetServiceQuota permission)"
+				if d.Hint != "" {
+					note = d.Hint
+				}
 				results[idx] = quotaResult{
-					warning: fmt.Sprintf("%s: %v", code, err),
+					warning: fmt.Sprintf("%s: %s", code, diag.FormatReportLine(d)),
 					item: &QuotaItem{
 						Code: code,
 						Name: defaultName,
 						Unit: "vCPU",
 						OK:   false,
-						Note: "Could not query (check AWS CLI auth & servicequotas:GetServiceQuota permission)",
+						Note: note,
 					},
 				}
 				return
