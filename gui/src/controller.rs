@@ -22046,4 +22046,256 @@ exit /b 0\r\n",
             assert_eq!(state.get_bootstrap_stages().row_count(), 1);
         });
     }
+
+    fn send_key(window: &slint::Window, text: impl Into<slint::SharedString>) {
+        let text = text.into();
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+        slint::platform::update_timers_and_animations();
+    }
+
+    fn flush_window_layout(window: &slint::Window, size: slint::LogicalSize) {
+        window.dispatch_event(slint::platform::WindowEvent::Resized { size });
+        slint::platform::update_timers_and_animations();
+        let _ = window.take_snapshot();
+        slint::platform::update_timers_and_animations();
+    }
+
+    fn make_log_rows(count: usize) -> ModelRc<LogRow> {
+        let rows: Vec<LogRow> = (0..count)
+            .map(|idx| LogRow {
+                text: format!(
+                    "[12:00:{:02}] Log entry #{idx} — system status ok",
+                    idx % 60
+                )
+                .into(),
+                level: if idx % 5 == 0 {
+                    "error".into()
+                } else if idx % 3 == 0 {
+                    "warn".into()
+                } else {
+                    "ok".into()
+                },
+            })
+            .collect();
+        ModelRc::from(Rc::new(VecModel::from(rows)))
+    }
+
+    #[test]
+    fn logs_tab_keyboard_scroll_overflowing_list_and_tab_passthrough() {
+        run_on_slint_thread(|ui| {
+            let win = ui.window();
+            let size = slint::LogicalSize::new(1140.0, 620.0);
+            win.set_size(size);
+            ui.show().expect("show headless AppWindow");
+
+            let state = ui.global::<AppState>();
+            state.set_active_tab(6);
+            state.set_all_logs(make_log_rows(60));
+            state.set_log_total_count(60);
+            state.set_log_shown_count(60);
+
+            // Force initial layout pass so ListView calculates visible-height and content-height.
+            flush_window_layout(win, size);
+
+            let visible_h = ui.get_logs_visible_height();
+            let viewport_h = ui.get_logs_viewport_height();
+            assert!(
+                visible_h > 0.0,
+                "expected positive visible height, got {visible_h}"
+            );
+            assert!(
+                viewport_h > visible_h,
+                "expected overflowing viewport ({viewport_h}) > visible height ({visible_h})"
+            );
+            let min_y = (visible_h - viewport_h).min(0.0);
+
+            // Tab into logs-focus
+            let mut focused = false;
+            for _ in 0..40 {
+                send_key(win, slint::platform::Key::Tab);
+                if ui.get_logs_list_has_focus() {
+                    focused = true;
+                    break;
+                }
+            }
+            assert!(focused, "Tab should focus logs-focus when logs exist");
+            assert_eq!(ui.get_logs_viewport_y(), 0.0);
+
+            // DownArrow moves viewport-y by -24px
+            send_key(win, slint::platform::Key::DownArrow);
+            assert!(
+                (ui.get_logs_viewport_y() - (-24.0_f32).max(min_y)).abs() < 0.5,
+                "DownArrow should scroll down by 24px, got {}",
+                ui.get_logs_viewport_y()
+            );
+
+            // UpArrow moves viewport-y back to 0px and clamps at 0px
+            send_key(win, slint::platform::Key::UpArrow);
+            assert!(
+                ui.get_logs_viewport_y().abs() < 0.5,
+                "UpArrow should scroll back to 0px, got {}",
+                ui.get_logs_viewport_y()
+            );
+            send_key(win, slint::platform::Key::UpArrow);
+            assert_eq!(
+                ui.get_logs_viewport_y(),
+                0.0,
+                "UpArrow at top must clamp to 0px"
+            );
+
+            // PageDown moves by max(visible_height - 24px, 24px).
+            // Note: Slint's virtualized ListView adjusts content-y by the height delta when
+            // non-uniform first/last rows (padding-top 10px vs 3px) scroll out of view.
+            let current_visible_h = ui.get_logs_visible_height();
+            let current_viewport_h = ui.get_logs_viewport_height();
+            let current_min_y = (current_visible_h - current_viewport_h).min(0.0);
+            let current_page_step = (current_visible_h - 24.0).max(24.0);
+            send_key(win, slint::platform::Key::PageDown);
+            let expected_page_down = (-current_page_step).max(current_min_y);
+            assert!(
+                (ui.get_logs_viewport_y() - expected_page_down).abs() <= 16.0,
+                "PageDown should scroll by ~{current_page_step}px to ~{expected_page_down}, got {}",
+                ui.get_logs_viewport_y()
+            );
+
+            // PageUp scrolls back toward 0px (allowing row-0 re-entry height delta) and
+            // a subsequent PageUp clamps strictly at 0px.
+            send_key(win, slint::platform::Key::PageUp);
+            assert!(
+                ui.get_logs_viewport_y().abs() <= 16.0,
+                "PageUp should return near 0px, got {}",
+                ui.get_logs_viewport_y()
+            );
+            send_key(win, slint::platform::Key::PageUp);
+            assert_eq!(
+                ui.get_logs_viewport_y(),
+                0.0,
+                "PageUp at top must clamp to 0px"
+            );
+
+            // End jumps to min_y and DownArrow at bottom stays clamped
+            send_key(win, slint::platform::Key::End);
+            let end_min_y = (ui.get_logs_visible_height() - ui.get_logs_viewport_height()).min(0.0);
+            assert!(
+                (ui.get_logs_viewport_y() - end_min_y).abs() <= 16.0,
+                "End should jump to min_y ({end_min_y}), got {}",
+                ui.get_logs_viewport_y()
+            );
+            send_key(win, slint::platform::Key::DownArrow);
+            let bottom_min_y =
+                (ui.get_logs_visible_height() - ui.get_logs_viewport_height()).min(0.0);
+            assert!(
+                (ui.get_logs_viewport_y() - bottom_min_y).abs() <= 16.0,
+                "DownArrow at bottom must clamp to min_y ({bottom_min_y}), got {}",
+                ui.get_logs_viewport_y()
+            );
+
+            // Home jumps back to 0px
+            send_key(win, slint::platform::Key::Home);
+            assert_eq!(
+                ui.get_logs_viewport_y(),
+                0.0,
+                "Home should jump back to 0px"
+            );
+
+            // Tab must NOT be consumed by logs-focus
+            send_key(win, slint::platform::Key::Tab);
+            assert!(
+                !ui.get_logs_list_has_focus(),
+                "Tab must not be consumed by logs-focus"
+            );
+        });
+    }
+
+    #[test]
+    fn logs_tab_keyboard_scroll_short_empty_and_shrunk_models() {
+        run_on_slint_thread(|ui| {
+            let win = ui.window();
+            let size = slint::LogicalSize::new(1140.0, 720.0);
+            win.set_size(size);
+            ui.show().expect("show headless AppWindow");
+
+            let state = ui.global::<AppState>();
+            state.set_active_tab(6);
+
+            // 1. Empty model: logs-focus is disabled and never receives Tab focus
+            state.set_all_logs(make_log_rows(0));
+            state.set_log_total_count(0);
+            state.set_log_shown_count(0);
+            flush_window_layout(win, size);
+
+            for _ in 0..40 {
+                send_key(win, slint::platform::Key::Tab);
+                assert!(
+                    !ui.get_logs_list_has_focus(),
+                    "Empty log list must not add a focusable tab stop"
+                );
+            }
+            assert_eq!(ui.get_logs_viewport_y(), 0.0);
+
+            // 2. Short model (fits within visible height): scroll keys keep viewport-y at 0px
+            state.set_all_logs(make_log_rows(2));
+            state.set_log_total_count(2);
+            state.set_log_shown_count(2);
+            flush_window_layout(win, size);
+
+            assert!(
+                ui.get_logs_viewport_height() <= ui.get_logs_visible_height(),
+                "2 log rows should fit without overflowing (viewport_h={}, visible_h={})",
+                ui.get_logs_viewport_height(),
+                ui.get_logs_visible_height()
+            );
+
+            let mut focused = false;
+            for _ in 0..40 {
+                send_key(win, slint::platform::Key::Tab);
+                if ui.get_logs_list_has_focus() {
+                    focused = true;
+                    break;
+                }
+            }
+            assert!(focused, "Short non-empty log list should be focusable");
+
+            for key in [
+                slint::platform::Key::DownArrow,
+                slint::platform::Key::PageDown,
+                slint::platform::Key::End,
+                slint::platform::Key::UpArrow,
+                slint::platform::Key::PageUp,
+                slint::platform::Key::Home,
+            ] {
+                send_key(win, key);
+                assert_eq!(
+                    ui.get_logs_viewport_y(),
+                    0.0,
+                    "Short list must keep viewport-y clamped to 0px"
+                );
+            }
+
+            // 3. Overflowing model scrolled to End, then shrunk to 2 rows: next keypress clamps to 0px
+            state.set_all_logs(make_log_rows(60));
+            state.set_log_total_count(60);
+            state.set_log_shown_count(60);
+            flush_window_layout(win, size);
+
+            send_key(win, slint::platform::Key::End);
+            assert!(
+                ui.get_logs_viewport_y() < 0.0,
+                "Overflowing list should scroll below 0px on End"
+            );
+
+            state.set_all_logs(make_log_rows(2));
+            state.set_log_total_count(2);
+            state.set_log_shown_count(2);
+            flush_window_layout(win, size);
+
+            send_key(win, slint::platform::Key::DownArrow);
+            assert_eq!(
+                ui.get_logs_viewport_y(),
+                0.0,
+                "Shrinking model while scrolled must clamp viewport-y back to 0px"
+            );
+        });
+    }
 }
