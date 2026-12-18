@@ -4,9 +4,10 @@ package stream
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -78,16 +79,20 @@ func FindMoonlight() string {
 
 // ResolveTailscaleIP asks the local Tailscale client for a peer's IPv4 address.
 func ResolveTailscaleIP(ctx context.Context, hostname string) string {
+	return defaultStreamRuntime().resolveTailscaleIP(ctx, hostname)
+}
+
+func (r streamRuntime) resolveTailscaleIP(ctx context.Context, hostname string) string {
 	hostname = strings.TrimSpace(hostname)
 	if err := ValidateHost(hostname); err != nil {
 		return ""
 	}
-	bin := toolpath.Resolve("tailscale")
+	rt := r.withDefaults()
+	bin := rt.resolveTool("tailscale")
 	if bin == "" {
 		return ""
 	}
-	cmd := exec.CommandContext(ctx, bin, "ip", "-4", "--", hostname)
-	out, err := cmd.Output()
+	out, err := rt.commandOutput(ctx, bin, "ip", "-4", "--", hostname)
 	if err != nil {
 		return ""
 	}
@@ -114,54 +119,109 @@ func (e *MoonlightExitError) Unwrap() error {
 
 var findMoonlightFunc = FindMoonlight
 
+var resolveToolFunc = toolpath.Resolve
+
+// LaunchMoonlightGUI opens the Moonlight desktop window without stream
+// arguments so the user can initiate pairing or select a host manually.
+func LaunchMoonlightGUI() error {
+	return defaultStreamRuntime().launchMoonlightGUI()
+}
+
+func (r streamRuntime) launchMoonlightGUI() error {
+	rt := r.withDefaults()
+	bin := rt.findMoonlight()
+	if bin == "" {
+		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
+	}
+	if err := rt.startDetached(bin); err != nil {
+		return fmt.Errorf("start moonlight: %w", err)
+	}
+	return nil
+}
+
+// BuildMoonlightArgs validates opts.Host and constructs the CLI arguments for
+// launching Moonlight Qt with normalized options and bounded bitrate.
+func BuildMoonlightArgs(opts LaunchOptions) ([]string, error) {
+	host := strings.TrimSpace(opts.Host)
+	if err := ValidateHost(host); err != nil {
+		return nil, fmt.Errorf("invalid Moonlight target host: %w", err)
+	}
+
+	displayMode := "fullscreen"
+	switch strings.ToLower(strings.TrimSpace(opts.DisplayMode)) {
+	case "fullscreen":
+		displayMode = "fullscreen"
+	case "borderless":
+		displayMode = "borderless"
+	case "windowed":
+		displayMode = "windowed"
+	}
+
+	captureKeys := "always"
+	if displayMode != "fullscreen" {
+		captureKeys = "never"
+	}
+	args := []string{"stream", host, "Desktop"}
+	// Forward Alt+Tab and Windows key only in fullscreen; allow local Alt-Tab in borderless/windowed.
+	args = append(args, "--capture-system-keys", captureKeys)
+	if opts.FPS > 0 {
+		args = append(args, "--fps", strconv.Itoa(opts.FPS))
+	}
+	if opts.BitrateKbps > 0 {
+		bitrate := min(max(opts.BitrateKbps, config.MinGameBitrateKbps), config.MaxGameBitrateKbps)
+		args = append(args, "--bitrate", strconv.Itoa(bitrate))
+	}
+	if w, h, ok := config.ParseResolution(strings.TrimSpace(opts.Resolution)); ok {
+		args = append(args, "--resolution", fmt.Sprintf("%dx%d", w, h))
+	}
+	args = append(args, "--display-mode", displayMode)
+
+	videoCodec := "auto"
+	switch strings.ToUpper(strings.TrimSpace(opts.VideoCodec)) {
+	case "AUTO":
+		videoCodec = "auto"
+	case "H.264", "H264":
+		videoCodec = "H.264"
+	case "HEVC", "H.265", "H265":
+		videoCodec = "HEVC"
+	case "AV1":
+		videoCodec = "AV1"
+	}
+	args = append(args, "--video-codec", videoCodec)
+
+	if opts.PerfOverlay {
+		args = append(args, "--performance-overlay")
+	} else {
+		args = append(args, "--no-performance-overlay")
+	}
+
+	return args, nil
+}
+
 // LaunchMoonlightWithContext starts Moonlight Qt and respects ctx cancellation
 // when opts.WaitForExit is true. Pre-launch failures (missing binary or failed
 // process start) return a plain error; post-launch abnormal exits return
 // *MoonlightExitError so callers can distinguish them for auto-stop decisions.
 func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
-	host := strings.TrimSpace(opts.Host)
-	if err := ValidateHost(host); err != nil {
-		return fmt.Errorf("invalid Moonlight target host: %w", err)
+	return defaultStreamRuntime().launchMoonlightWithContext(ctx, opts)
+}
+
+func (r streamRuntime) launchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
+	args, err := BuildMoonlightArgs(opts)
+	if err != nil {
+		return err
 	}
-	bin := findMoonlightFunc()
+	rt := r.withDefaults()
+	bin := rt.findMoonlight()
 	if bin == "" {
 		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
 	}
-	args := []string{"stream", host, "Desktop"}
-	// Forward Alt+Tab and Windows key directly to the cloud gaming PC
-	args = append(args, "--capture-system-keys", "always")
-	if opts.FPS > 0 {
-		args = append(args, "--fps", strconv.Itoa(opts.FPS))
-	}
-	if opts.BitrateKbps > 0 {
-		args = append(args, "--bitrate", strconv.Itoa(opts.BitrateKbps))
-	}
-	if w, h, ok := config.ParseResolution(strings.TrimSpace(opts.Resolution)); ok {
-		args = append(args, "--resolution", fmt.Sprintf("%dx%d", w, h))
-	}
-	switch strings.ToLower(opts.DisplayMode) {
-	case "fullscreen", "borderless", "windowed":
-		args = append(args, "--display-mode", strings.ToLower(opts.DisplayMode))
-	}
-	switch strings.ToUpper(opts.VideoCodec) {
-	case "AUTO":
-		args = append(args, "--video-codec", "auto")
-	case "H.264", "H264":
-		args = append(args, "--video-codec", "H.264")
-	case "HEVC", "H.265", "H265":
-		args = append(args, "--video-codec", "HEVC")
-	case "AV1":
-		args = append(args, "--video-codec", "AV1")
-	}
-	if opts.PerfOverlay {
-		args = append(args, "--performance-overlay")
-	}
 	if opts.WaitForExit {
-		cmd := exec.CommandContext(ctx, bin, args...)
-		if err := cmd.Start(); err != nil {
+		waitFn, err := rt.startAndWait(ctx, bin, args...)
+		if err != nil {
 			return fmt.Errorf("start moonlight: %w", err)
 		}
-		if err := cmd.Wait(); err != nil {
+		if err := waitFn(); err != nil {
 			return &MoonlightExitError{
 				Err:       err,
 				Cancelled: ctx.Err() != nil,
@@ -169,14 +229,47 @@ func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 		}
 		return nil
 	}
-	cmd := exec.Command(bin, args...)
-	return cmd.Start()
+	return rt.startDetached(bin, args...)
 }
 
-func summarizeDepFailure(name, raw string, err error) string {
+var depProbeTimeout = 5 * time.Second
+
+func isWindowsAppsPath(binPath string) bool {
+	normalized := strings.ToLower(strings.ReplaceAll(binPath, "/", `\`))
+	return strings.Contains(normalized, `\windowsapps\`)
+}
+
+func summarizeDepFailure(name, binPath, raw string, runErr, ctxErr error) string {
+	if errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(runErr, context.DeadlineExceeded) {
+		return fmt.Sprintf("%s health check timed out — binary may be hung or awaiting interactive input", name)
+	}
+
+	lowerRaw := strings.ToLower(raw)
+	if isWindowsAppsPath(binPath) || strings.Contains(lowerRaw, "install from the microsoft store") {
+		return fmt.Sprintf("%s resolved to a WindowsApps stub — install the official native %s binary", name, name)
+	}
+
 	if strings.Contains(raw, "ModuleNotFoundError: No module named 'awscli'") {
 		return "Broken Python awscli shim — reinstall AWS CLI v2"
 	}
+
+	if strings.Contains(raw, "ModuleNotFoundError:") ||
+		strings.Contains(raw, "ImportError:") ||
+		strings.Contains(raw, "Fatal error in launcher:") ||
+		strings.Contains(raw, "No Python at ") ||
+		strings.Contains(lowerRaw, "python was not found") ||
+		strings.Contains(raw, "Traceback (most recent call last):") {
+		return fmt.Sprintf("Broken Python shim for %s — reinstall %s", name, name)
+	}
+
+	if strings.Contains(lowerRaw, "is not recognized as an internal or external command") ||
+		strings.Contains(lowerRaw, "the system cannot find the path specified") ||
+		strings.Contains(lowerRaw, "the system cannot find the file specified") ||
+		strings.Contains(lowerRaw, "cannot find the batch label specified") ||
+		strings.Contains(lowerRaw, "the input line is too long") {
+		return fmt.Sprintf("Broken batch shim for %s — reinstall %s", name, name)
+	}
+
 	lines := strings.Split(strings.TrimSpace(raw), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
@@ -184,24 +277,29 @@ func summarizeDepFailure(name, raw string, err error) string {
 			return fmt.Sprintf("%s failed health check: %s", name, line)
 		}
 	}
-	return fmt.Sprintf("%s failed health check: %v", name, err)
+	return fmt.Sprintf("%s failed health check: %v", name, runErr)
 }
 
 func probeCLI(parent context.Context, name string, versionArgs []string, req string) DepStatus {
-	p := toolpath.Resolve(name)
+	return defaultStreamRuntime().probeCLI(parent, name, versionArgs, req)
+}
+
+func (r streamRuntime) probeCLI(parent context.Context, name string, versionArgs []string, req string) DepStatus {
+	rt := r.withDefaults()
+	p := rt.resolveTool(name)
 	if p == "" {
 		return DepStatus{Name: name, Installed: false, Required: req}
 	}
 	if len(versionArgs) > 0 {
-		tctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		tctx, cancel := context.WithTimeout(parent, depProbeTimeout)
 		defer cancel()
-		out, runErr := exec.CommandContext(tctx, p, versionArgs...).CombinedOutput()
+		out, runErr := rt.combinedOutput(tctx, p, versionArgs...)
 		if runErr != nil {
 			return DepStatus{
 				Name:      name,
 				Installed: true,
 				Broken:    true,
-				Error:     summarizeDepFailure(name, string(out), runErr),
+				Error:     summarizeDepFailure(name, p, string(out), runErr, tctx.Err()),
 				Path:      p,
 				Required:  req,
 			}
@@ -210,20 +308,104 @@ func probeCLI(parent context.Context, name string, versionArgs []string, req str
 	return DepStatus{Name: name, Installed: true, Path: p, Required: req}
 }
 
+type tailscaleStatusJSON struct {
+	BackendState string `json:"BackendState"`
+}
+
+func formatTailscaleLoginHint(state string) string {
+	switch state {
+	case "NeedsLogin", "NoState", "LoggedOut":
+		return fmt.Sprintf("Tailscale is not signed in (state: %s) — open Tailscale and sign in", state)
+	case "Stopped":
+		return "Tailscale is stopped — open Tailscale and connect"
+	case "":
+		return "Tailscale is not connected — open Tailscale and sign in"
+	default:
+		return fmt.Sprintf("Tailscale is not connected (state: %s) — open Tailscale and sign in", state)
+	}
+}
+
+// CheckTailscaleStatus verifies that the local Tailscale CLI is installed,
+// healthy, and signed in (`BackendState == "Running"`) within a 5-second timeout.
+func CheckTailscaleStatus(parent context.Context) DepStatus {
+	return defaultStreamRuntime().checkTailscaleStatus(parent)
+}
+
+func (r streamRuntime) checkTailscaleStatus(parent context.Context) DepStatus {
+	const req = "Private encrypted tunnel to cloud VM"
+	if parent == nil {
+		parent = context.Background()
+	}
+	rt := r.withDefaults()
+	p := rt.resolveTool("tailscale")
+	if p == "" {
+		return DepStatus{Name: "tailscale", Installed: false, Required: req}
+	}
+
+	tctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+
+	if out, runErr := rt.combinedOutput(tctx, p, "--version"); runErr != nil {
+		return DepStatus{
+			Name:      "tailscale",
+			Installed: true,
+			Broken:    true,
+			Error:     summarizeDepFailure("tailscale", p, string(out), runErr, tctx.Err()),
+			Path:      p,
+			Required:  req,
+		}
+	}
+
+	out, runErr := rt.combinedOutput(tctx, p, "status", "--json")
+	var st tailscaleStatusJSON
+	if jsonErr := json.Unmarshal(out, &st); jsonErr == nil && strings.TrimSpace(st.BackendState) != "" {
+		if st.BackendState == "Running" {
+			return DepStatus{Name: "tailscale", Installed: true, Path: p, Required: req}
+		}
+		return DepStatus{
+			Name:      "tailscale",
+			Installed: true,
+			Broken:    true,
+			Error:     formatTailscaleLoginHint(strings.TrimSpace(st.BackendState)),
+			Path:      p,
+			Required:  req,
+		}
+	}
+
+	if runErr != nil {
+		detail := summarizeDepFailure("tailscale", p, string(out), runErr, tctx.Err())
+		return DepStatus{
+			Name:      "tailscale",
+			Installed: true,
+			Broken:    true,
+			Error:     fmt.Sprintf("Tailscale is not signed in or daemon is not running — open Tailscale and sign in (%s)", detail),
+			Path:      p,
+			Required:  req,
+		}
+	}
+
+	return DepStatus{
+		Name:      "tailscale",
+		Installed: true,
+		Broken:    true,
+		Error:     "Tailscale status could not be verified — open Tailscale and sign in",
+		Path:      p,
+		Required:  req,
+	}
+}
+
 // CheckDeps inspects local Windows/host tools needed for GCP, AWS, and streaming,
-// running a lightweight --version health check on CLI binaries to detect broken shims.
+// running a lightweight --version health check on CLI binaries to detect broken shims
+// and verifying Tailscale login state via `tailscale status --json`.
 func CheckDeps(ctx context.Context) []DepStatus {
+	return defaultStreamRuntime().checkDeps(ctx)
+}
+
+func (r streamRuntime) checkDeps(ctx context.Context) []DepStatus {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	moonPath := FindMoonlight()
-	results := make([]DepStatus, 5)
-	results[0] = DepStatus{
-		Name:      "moonlight",
-		Installed: moonPath != "",
-		Path:      moonPath,
-		Required:  "Streaming games (all providers)",
-	}
+	rt := r.withDefaults()
 
 	type spec struct {
 		idx  int
@@ -232,18 +414,24 @@ func CheckDeps(ctx context.Context) []DepStatus {
 		req  string
 	}
 	specs := []spec{
-		{1, "tailscale", []string{"--version"}, "Private encrypted tunnel to cloud VM"},
+		{0, "moonlight", []string{"--version"}, "Streaming games (all providers)"},
 		{2, "gcloud", []string{"--version"}, "GCP auth fallback (optional if using Service Account JSON)"},
 		{3, "aws", []string{"--version"}, "AWS EC2 Spot provisioning"},
 		{4, "ssh", []string{"-V"}, "Direct shell / own Linux host"},
 	}
 
+	results := make([]DepStatus, 5)
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results[1] = rt.checkTailscaleStatus(ctx)
+	}()
 	for _, s := range specs {
 		wg.Add(1)
 		go func(sp spec) {
 			defer wg.Done()
-			results[sp.idx] = probeCLI(ctx, sp.name, sp.args, sp.req)
+			results[sp.idx] = rt.probeCLI(ctx, sp.name, sp.args, sp.req)
 		}(s)
 	}
 	wg.Wait()

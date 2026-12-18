@@ -1,6 +1,97 @@
 import { Theme } from "../theme.slint";
-import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, Divider, StatusPill, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
+import { AppState, AppLogic, BootstrapStageRow } from "../types.slint";
+import { Card, SectionHeading, Divider, StatusPill, TargetBadge, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
+
+component BootstrapStageItem inherits Rectangle {
+    in property <BootstrapStageRow> stage;
+
+    property <bool> is-failed: root.stage.state == "failed";
+    property <bool> is-running: root.stage.state == "running";
+    property <bool> is-ok: root.stage.state == "ok";
+    property <bool> is-warn: root.stage.state == "warn";
+
+    property <color> badge-color:
+        root.is-failed ? Theme.accent-red
+        : root.is-running ? Theme.accent-sky
+        : root.is-warn ? Theme.accent-amber
+        : root.is-ok ? Theme.accent-green
+        : Theme.text-muted;
+
+    property <string> icon-glyph:
+        root.is-failed ? "×"
+        : root.is-ok ? "✓"
+        : root.is-warn ? "!"
+        : root.is-running ? "●"
+        : "○";
+
+    background: root.is-failed ? Theme.accent-red-soft
+        : root.is-running ? Theme.accent-sky-soft
+        : transparent;
+    border-color: root.is-failed ? Theme.accent-red
+        : root.is-running ? Theme.accent-sky
+        : transparent;
+    border-width: (root.is-failed || root.is-running) ? 1px : 0px;
+    border-radius: Theme.radius-sm;
+    vertical-stretch: 0;
+
+    accessible-role: list-item;
+    accessible-label: "\{root.stage.index}. \{root.stage.name}";
+    accessible-description: root.stage.state-label;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                border-width: 1px;
+                border-color: root.badge-color;
+                background: transparent;
+                vertical-stretch: 0;
+
+                Text {
+                    text: root.icon-glyph;
+                    color: root.badge-color;
+                    font-size: 11px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: "\{root.stage.index}. \{root.stage.name}";
+                color: root.is-failed ? #FFDAD6
+                    : (root.is-ok || root.is-running || root.is-warn) ? Theme.text-primary
+                    : Theme.text-muted;
+                font-size: Theme.font-sm;
+                font-weight: (root.is-failed || root.is-running) ? 600 : 400;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Text {
+            text: root.stage.state-label;
+            color: root.badge-color;
+            font-size: Theme.font-xs;
+            font-family: "Consolas";
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+    }
+}
 
 export component HomeTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -14,6 +105,50 @@ export component HomeTab inherits VerticalLayout {
         action-clicked => {
             AppLogic.request-tab-switch(1);
         }
+    }
+
+    if AppState.preflight-error != "" : CalloutBanner {
+        message: AppState.preflight-error;
+        primary-action-label: "Open Setup";
+        action-label: "Dismiss";
+        action-ghost: true;
+        show-alert-icon: true;
+        accent: Theme.accent-red;
+        text-color: #FFDAD6;
+        bg: Theme.accent-red-soft;
+        primary-action-clicked => {
+            AppLogic.dismiss-preflight-error();
+            AppLogic.request-tab-switch(1);
+        }
+        action-clicked => {
+            AppLogic.dismiss-preflight-error();
+        }
+    }
+
+    if AppState.session-warning-level > 0 && !AppState.session-warning-dismissed && AppState.session-warning-text != "" : CalloutBanner {
+        message: AppState.session-warning-text;
+        action-label: "Dismiss";
+        action-ghost: true;
+        show-alert-icon: true;
+        accent: AppState.session-warning-level >= 2 ? Theme.accent-red : Theme.accent-amber;
+        text-color: AppState.session-warning-level >= 2 ? #FFDAD6 : Theme.accent-amber;
+        bg: AppState.session-warning-level >= 2 ? Theme.accent-red-soft : Theme.accent-amber-soft;
+        action-clicked => { AppLogic.dismiss-session-warning(); }
+    }
+
+    if AppState.pairing-recovery-text != "" : CalloutBanner {
+        message: AppState.pairing-recovery-text;
+        secondary-action-label: AppState.vm-tailscale-ip != "" ? "Copy Tailscale IP" : "";
+        primary-action-label: "Open Moonlight";
+        action-label: "Dismiss";
+        action-ghost: true;
+        actions-enabled: !AppState.busy && AppState.backend-ok;
+        show-alert-icon: true;
+        accent: Theme.accent-amber;
+        bg: Theme.accent-amber-soft;
+        secondary-action-clicked => { AppLogic.copy-tailscale-ip(); }
+        primary-action-clicked => { AppLogic.open-moonlight(); }
+        action-clicked => { AppLogic.dismiss-pairing-recovery(); }
     }
 
     if AppState.error-hint != "" && AppState.error-hint-is-stockout : CalloutBanner {
@@ -79,6 +214,76 @@ export component HomeTab inherits VerticalLayout {
                     variant: "secondary";
                     compact: true;
                     clicked => { AppLogic.dismiss-error-hint(); }
+                }
+            }
+        }
+    }
+
+    if AppState.bootstrap-failed : Rectangle {
+        vertical-stretch: 0;
+        background: Theme.accent-red-soft;
+        border-color: Theme.accent-red;
+        border-width: 1px;
+        border-radius: Theme.radius-md;
+
+        HorizontalLayout {
+            padding: 12px;
+            spacing: 10px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 10px;
+                horizontal-stretch: 1;
+                alignment: start;
+
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 10px;
+                    border-width: 1.5px;
+                    border-color: Theme.accent-red;
+                    background: transparent;
+                    y: (parent.height - self.height) / 2;
+
+                    Text {
+                        text: "!";
+                        color: Theme.accent-red;
+                        font-size: Theme.font-xs;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: "Bootstrap Failed: VM provisioning encountered an error. Review the bootstrap logs below and stop the VM to halt GPU charges.";
+                    color: #FFDAD6;
+                    font-size: Theme.font-sm;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+
+                ActionButton {
+                    text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
+                    clicked => { AppLogic.check-bootstrap(); }
+                }
+
+                ActionButton {
+                    text: "Stop VM";
+                    variant: "danger";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok && !AppState.vm-missing;
+                    clicked => { AppLogic.stop-box(); }
                 }
             }
         }
@@ -153,7 +358,9 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 if AppState.boot-wait-active || AppState.vm-running : StatusPill {
-                    text: AppState.sunshine-ready ? "Sunshine: Online" : "Sunshine: Checking...";
+                    text: AppState.sunshine-ready
+                        ? (AppState.active-target-name != "" ? "Sunshine: Online (\{AppState.active-target-name})" : "Sunshine: Online")
+                        : "Sunshine: Checking...";
                     accent: AppState.sunshine-ready ? Theme.accent-green : Theme.text-muted;
                     bg: AppState.sunshine-ready ? Theme.accent-green-soft : Theme.bg-input;
                 }
@@ -208,7 +415,10 @@ export component HomeTab inherits VerticalLayout {
             MetricTile {
                 label: "SESSION TIMER";
                 value: AppState.boot-wait-active ? "Starting..." : AppState.vm-session-timer;
+                subtext: AppState.boot-wait-active ? "" : AppState.vm-session-timer-subtext;
                 value-color: AppState.boot-wait-active ? Theme.accent-sky
+                    : AppState.session-warning-level >= 2 ? Theme.accent-red
+                    : AppState.session-warning-level == 1 ? Theme.accent-amber
                     : AppState.vm-running ? Theme.accent-green
                     : Theme.text-muted;
             }
@@ -430,19 +640,98 @@ export component HomeTab inherits VerticalLayout {
         }
 
         if AppState.vm-public-ip != "" || AppState.vm-tailscale-ip != "" : HorizontalLayout {
-            spacing: Theme.space-lg;
+            spacing: Theme.space-sm;
             alignment: start;
 
-            if AppState.vm-public-ip != "" : Text {
-                text: "Public IP: \{AppState.vm-public-ip}";
-                color: Theme.text-muted;
-                font-size: Theme.font-sm;
+            if AppState.vm-public-ip != "" : ActionButton {
+                text: "Public IP: \{AppState.vm-public-ip} · Copy";
+                accessible-name: "Copy Public IP \{AppState.vm-public-ip}";
+                variant: "secondary";
+                compact: true;
+                clicked => { AppLogic.copy-vm-public-ip(); }
             }
-            if AppState.vm-tailscale-ip != "" : Text {
-                text: "Tailscale IP: \{AppState.vm-tailscale-ip}";
-                color: Theme.accent-sky;
-                font-size: Theme.font-sm;
-                font-weight: 600;
+            if AppState.active-target-is-selected && AppState.vm-tailscale-ip == "" && AppState.vm-public-ip != "" : Text {
+                text: "Direct IP (secondary VM)";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                vertical-alignment: center;
+            }
+            if AppState.vm-tailscale-ip != "" : ActionButton {
+                text: "Tailscale IP: \{AppState.vm-tailscale-ip} · Copy";
+                accessible-name: "Copy Tailscale IP \{AppState.vm-tailscale-ip}";
+                variant: "secondary";
+                compact: true;
+                clicked => { AppLogic.copy-vm-tailscale-ip(); }
+            }
+        }
+
+        if AppState.vm-running : Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: Theme.space-sm;
+
+                Text {
+                    text: "REMOTE ACCESS";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                    letter-spacing: 0.6px;
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: start;
+
+                    if AppState.vm-os-mode-index == 1 : ActionButton {
+                        text: "Open RDP";
+                        accessible-name: "Open Remote Desktop over Tailscale";
+                        variant: "secondary";
+                        compact: true;
+                        clicked => { AppLogic.open-vm-rdp(); }
+                    }
+                    ActionButton {
+                        text: "Open SSH";
+                        accessible-name: "Open interactive SSH terminal";
+                        variant: "secondary";
+                        compact: true;
+                        clicked => { AppLogic.open-vm-ssh(); }
+                    }
+                    ActionButton {
+                        text: "Open Sunshine UI";
+                        accessible-name: "Open Sunshine web UI over Tailscale";
+                        variant: "secondary";
+                        compact: true;
+                        clicked => { AppLogic.open-sunshine-ui(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: start;
+
+                    ActionButton {
+                        text: "Copy Sunshine Pass";
+                        accessible-name: "Copy Sunshine Password";
+                        variant: "secondary";
+                        compact: true;
+                        enabled: AppState.sunshine-pass != "";
+                        clicked => { AppLogic.copy-sunshine-password(); }
+                    }
+                    if AppState.vm-os-mode-index == 1 : ActionButton {
+                        text: "Copy Win Pass";
+                        accessible-name: "Copy Windows Admin Password";
+                        variant: "secondary";
+                        compact: true;
+                        enabled: AppState.win-password != "";
+                        clicked => { AppLogic.copy-win-password(); }
+                    }
+                }
             }
         }
 
@@ -479,13 +768,15 @@ export component HomeTab inherits VerticalLayout {
                     alignment: start;
 
                     ActionButton {
-                        text: "Start & Play";
+                        text: AppState.preflight-running ? "Checking..." : "Start & Play";
                         variant: "success";
-                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
+                        enabled: !AppState.busy && !AppState.preflight-running && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
                         clicked => { AppLogic.start-and-play(); }
                     }
                     Text {
-                        text: "Starts VM and opens Moonlight";
+                        text: AppState.active-target-name != ""
+                            ? "Starts \{AppState.active-target-name} and opens Moonlight"
+                            : "Starts VM and opens Moonlight";
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
                         horizontal-alignment: center;
@@ -535,16 +826,190 @@ export component HomeTab inherits VerticalLayout {
         }
     }
 
-    // Card 2: Compact Companion Card — Quick Launch & Pairing
+    // Card 2: Own PC / Home Server ($0.00/hr)
     Card {
-        accessible-title: "Quick Launch & Pairing";
+        accessible-title: "Own PC / Home Server";
 
-        SectionHeading {
-            text: "Quick Launch & Pairing";
-            level: 3;
+        HorizontalLayout {
+            spacing: Theme.space-sm;
+            alignment: space-between;
+
+            SectionHeading {
+                text: "Own PC / Home Server";
+                level: 2;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: end;
+
+                StatusPill {
+                    text: "$0.00/hr — Local / Tailscale";
+                    accent: Theme.accent-green;
+                    bg: Theme.accent-green-soft;
+                }
+
+                if AppState.own-host != "" : StatusPill {
+                    text: AppState.own-status == "ONLINE"
+                        ? "● ONLINE · Sunshine Ready"
+                        : AppState.own-status == "WAKING"
+                            ? "● WAKING"
+                            : AppState.own-status == "CHECKING"
+                                ? "● CHECKING"
+                                : "● OFFLINE";
+                    accent: AppState.own-status == "ONLINE" ? Theme.accent-green
+                        : AppState.own-status == "WAKING" ? Theme.accent-amber
+                        : AppState.own-status == "CHECKING" ? Theme.accent-sky
+                        : Theme.accent-amber;
+                    bg: AppState.own-status == "ONLINE" ? Theme.accent-green-soft
+                        : AppState.own-status == "WAKING" ? Theme.accent-amber-soft
+                        : AppState.own-status == "CHECKING" ? Theme.accent-sky-soft
+                        : Theme.accent-amber-soft;
+                }
+            }
         }
 
-        // Top Row: Own PC / Home Server
+        // Target Host & Wake-on-LAN info bar
+        Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: Theme.space-lg;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    horizontal-stretch: 1;
+                    alignment: start;
+
+                    Text {
+                        text: "Target Host:";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: AppState.own-host == ""
+                            ? "Not configured"
+                            : (AppState.own-resolved-ip != "" && AppState.own-resolved-ip != AppState.own-host)
+                                ? "\{AppState.own-host} -> \{AppState.own-resolved-ip}\{AppState.own-transport != "" ? " (\{AppState.own-transport})" : ""}"
+                                : "\{AppState.own-host}\{AppState.own-transport != "" ? " (\{AppState.own-transport})" : ""}";
+                        color: AppState.own-host != "" ? Theme.text-primary : Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    horizontal-stretch: 1;
+                    alignment: start;
+
+                    Text {
+                        text: "Wake-on-LAN:";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: AppState.own-mac != "" ? AppState.own-mac : "Not configured";
+                        color: AppState.own-mac != "" ? Theme.text-primary : Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+
+        // Own PC Action Buttons
+        HorizontalLayout {
+            spacing: Theme.space-sm;
+            alignment: start;
+
+            ActionButton {
+                text: "Play Own PC";
+                variant: "primary";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok && AppState.own-host != "";
+                clicked => { AppLogic.play-own-pc(); }
+            }
+
+            ActionButton {
+                text: "Wake PC";
+                variant: "secondary";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok && AppState.own-host != "" && AppState.own-mac != "";
+                clicked => { AppLogic.wake-own-pc(); }
+            }
+
+            ActionButton {
+                text: AppState.own-checking ? "Checking..." : "Check Status";
+                variant: "secondary";
+                compact: true;
+                enabled: !AppState.own-checking && AppState.backend-ok && AppState.own-host != "";
+                clicked => { AppLogic.check-own-status(); }
+            }
+
+            ActionButton {
+                text: AppState.own-host != "" ? "Edit" : "Configure Own PC";
+                accessible-name: AppState.own-host != "" ? "Edit Own PC settings" : "Configure Own PC";
+                variant: "secondary";
+                compact: true;
+                clicked => {
+                    AppState.config-section = 0;
+                    AppLogic.request-tab-switch(5);
+                }
+            }
+        }
+
+        Text {
+            text: AppState.own-mac == ""
+                ? "Wake PC is disabled until a Wake-on-LAN MAC address is set in Config (same local network required)."
+                : "Wake-on-LAN broadcasts a magic packet on your local network (requires the same LAN; remote wake over Tailscale is not supported).";
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            wrap: word-wrap;
+        }
+
+        if AppState.own-host != "" : Divider { }
+
+        if AppState.own-host != "" : LabeledLineEdit {
+            label: "Pair Own PC (4-Digit PIN)";
+            accessible-name-override: "Own PC 4-Digit PIN";
+            hint: "Enter the 4-digit PIN displayed by Moonlight when clicking your Own PC host.";
+            show-hint: false;
+            label-color: Theme.text-primary;
+            label-font-weight: 600;
+            row-spacing: Theme.space-sm;
+            input-width: 110px;
+            input-height: 32px;
+            placeholder-text: "1234";
+            text <=> AppState.own-pair-pin;
+
+            ActionButton {
+                text: "Pair Own PC";
+                variant: "primary";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok && AppState.own-host != "" && AppState.own-pair-pin != "";
+                clicked => { AppLogic.pair-own-pc(AppState.own-pair-pin); }
+            }
+        }
+    }
+
+    // Card 3: Cloud VM Moonlight Pairing & Bootstrap
+    Card {
+        accessible-title: "Moonlight Pairing & VM Bootstrap";
+
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
@@ -553,77 +1018,78 @@ export component HomeTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
                 alignment: start;
 
-                Text {
-                    text: "Own PC / Home Server ($0.00/hr)";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-body;
-                    font-weight: 600;
-                    vertical-alignment: center;
+                SectionHeading {
+                    text: "Moonlight Pairing & VM Bootstrap";
+                    level: 3;
                 }
 
-                Rectangle {
-                    background: Theme.bg-input;
-                    border-color: Theme.border-subtle;
-                    border-width: 1px;
-                    border-radius: Theme.radius-sm;
-                    height: 26px;
-                    vertical-stretch: 0;
-
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        Text {
-                            text: AppState.own-host != "" ? AppState.own-host : "Not configured";
-                            color: AppState.own-host != "" ? Theme.text-secondary : Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            vertical-alignment: center;
-                        }
-                    }
+                if AppState.active-target-name != "" : TargetBadge {
+                    text: AppState.vm-public-ip != ""
+                        ? "Target: \{AppState.active-target-name} (\{AppState.vm-public-ip})"
+                        : "Target: \{AppState.active-target-name}";
+                    selected: AppState.active-target-is-selected;
                 }
             }
 
             HorizontalLayout {
-                spacing: Theme.space-sm;
+                spacing: Theme.space-xs;
                 alignment: end;
 
-                if AppState.own-host != "" : ActionButton {
-                    text: "Play Own PC";
-                    variant: "primary";
-                    compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
-                    clicked => { AppLogic.play-own-pc(); }
+                StatusPill {
+                    text: AppState.pairing-status == "paired" ? "Paired"
+                        : AppState.pairing-status == "unpaired" ? "Pairing Needed"
+                        : "Unknown";
+                    accent: AppState.pairing-status == "paired" ? Theme.accent-green
+                        : AppState.pairing-status == "unpaired" ? Theme.accent-amber
+                        : Theme.text-muted;
+                    bg: AppState.pairing-status == "paired" ? Theme.accent-green-soft
+                        : AppState.pairing-status == "unpaired" ? Theme.accent-amber-soft
+                        : Theme.bg-input;
                 }
-                ActionButton {
-                    text: AppState.own-host != "" ? "Edit" : "Configure Own PC";
-                    accessible-name: AppState.own-host != "" ? "Edit Own PC settings" : "Configure Own PC";
-                    compact: true;
-                    clicked => {
-                        AppState.config-section = 0;
-                        AppLogic.request-tab-switch(5);
+
+                if AppState.bootstrap-source != "" : Rectangle {
+                    height: 24px;
+                    vertical-stretch: 0;
+                    background: Theme.bg-card-alt;
+                    border-color: Theme.border-subtle;
+                    border-width: 1px;
+                    border-radius: Theme.radius-sm;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        alignment: center;
+
+                        Text {
+                            text: AppState.bootstrap-source;
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
                     }
                 }
-            }
-        }
 
-        Divider { }
-
-        // Bottom Section: Moonlight Pairing & Bootstrap
-        HorizontalLayout {
-            spacing: Theme.space-sm;
-            alignment: space-between;
-
-            Text {
-                text: "Moonlight Pairing";
-                color: Theme.text-primary;
-                font-size: Theme.font-body;
-                font-weight: 600;
-                vertical-alignment: center;
-            }
-
-            if AppState.bootstrap-ready : StatusPill {
-                text: "Bootstrap Ready";
-                accent: Theme.accent-green;
-                bg: Theme.accent-green-soft;
+                if AppState.bootstrap-failed || AppState.bootstrap-overall-state == "failed" : StatusPill {
+                    text: "Bootstrap Failed";
+                    accent: Theme.accent-red;
+                    bg: Theme.accent-red-soft;
+                }
+                if !AppState.bootstrap-failed && AppState.bootstrap-overall-state == "degraded" : StatusPill {
+                    text: "Degraded";
+                    accent: Theme.accent-amber;
+                    bg: Theme.accent-amber-soft;
+                }
+                if !AppState.bootstrap-failed && (AppState.bootstrap-overall-state == "ready" || (AppState.bootstrap-overall-state == "" && AppState.bootstrap-ready)) : StatusPill {
+                    text: "Bootstrap Ready";
+                    accent: Theme.accent-green;
+                    bg: Theme.accent-green-soft;
+                }
+                if !AppState.bootstrap-failed && !AppState.bootstrap-ready && (AppState.bootstrap-overall-state == "installing" || AppState.bootstrap-polling || AppState.checking-bootstrap) : StatusPill {
+                    text: "Bootstrapping...";
+                    accent: Theme.accent-sky;
+                    bg: Theme.accent-sky-soft;
+                }
             }
         }
 
@@ -645,19 +1111,19 @@ export component HomeTab inherits VerticalLayout {
                     font-weight: 700;
                 }
                 Text {
-                    text: "1. Start your cloud VM and wait until Bootstrap Ready appears above.";
+                    text: "1. Start your VM and copy its Tailscale IP above once Sunshine is online.";
                     color: Theme.text-secondary;
                     font-size: Theme.font-xs;
                     wrap: word-wrap;
                 }
                 Text {
-                    text: "2. Open Moonlight on your PC and click your CloudRig host to view its 4-digit PIN.";
+                    text: "2. Click Open Moonlight, add or select your CloudRig host, and note the 4-digit PIN.";
                     color: Theme.text-secondary;
                     font-size: Theme.font-xs;
                     wrap: word-wrap;
                 }
                 Text {
-                    text: "3. Type the 4-digit PIN below and click Pair Moonlight.";
+                    text: "3. Type the 4-digit PIN below and click Pair Sunshine.";
                     color: Theme.text-secondary;
                     font-size: Theme.font-xs;
                     wrap: word-wrap;
@@ -678,7 +1144,15 @@ export component HomeTab inherits VerticalLayout {
             text <=> AppState.pair-pin;
 
             ActionButton {
-                text: "Pair Moonlight";
+                text: "Open Moonlight";
+                variant: "secondary";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok;
+                clicked => { AppLogic.open-moonlight(); }
+            }
+
+            ActionButton {
+                text: "Pair Sunshine";
                 variant: "primary";
                 compact: true;
                 enabled: !AppState.busy && AppState.backend-ok && AppState.pair-pin != "";
@@ -693,21 +1167,182 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
-        if AppState.bootstrap-lines.length > 0 : Rectangle {
+        // Red failure callout with failed stage title, reason, and recovery hint
+        if AppState.bootstrap-failed || AppState.bootstrap-overall-state == "failed" : Rectangle {
+            background: Theme.accent-red-soft;
+            border-color: Theme.accent-red;
+            border-width: 1px;
+            border-radius: Theme.radius-md;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: Theme.space-md;
+                spacing: 10px;
+                alignment: start;
+
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 11px;
+                    border-width: 1.5px;
+                    border-color: Theme.accent-red;
+                    background: transparent;
+                    vertical-stretch: 0;
+
+                    Text {
+                        text: "!";
+                        color: Theme.accent-red;
+                        font-size: 12px;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    horizontal-stretch: 1;
+
+                    Text {
+                        text: AppState.bootstrap-failed-stage != "" ? AppState.bootstrap-failed-stage : "VM bootstrap failed";
+                        color: Theme.accent-red;
+                        font-size: Theme.font-body;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                    }
+
+                    if AppState.bootstrap-failure-reason != "" : Text {
+                        text: AppState.bootstrap-failure-reason;
+                        color: #FFDAD6;
+                        font-size: Theme.font-sm;
+                        wrap: word-wrap;
+                    }
+
+                    if AppState.bootstrap-recovery-hint != "" : Text {
+                        text: AppState.bootstrap-recovery-hint;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        // 2-Column Stage Checklist inside Recessed Dark Panel
+        if AppState.bootstrap-stages.length > 0 : Rectangle {
             background: Theme.bg-input;
             border-color: Theme.border-subtle;
             border-width: 1px;
-            border-radius: Theme.radius-sm;
+            border-radius: Theme.radius-md;
+            vertical-stretch: 0;
 
-            VerticalLayout {
-                padding: 10px;
-                spacing: 4px;
-                for line in AppState.bootstrap-lines : Text {
-                    text: line;
-                    color: Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    font-family: "Consolas";
-                    wrap: word-wrap;
+            accessible-role: list;
+            accessible-label: "VM Bootstrap Stages";
+            accessible-item-count: AppState.bootstrap-stages.length;
+
+            HorizontalLayout {
+                padding: Theme.space-md;
+                spacing: Theme.space-md;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    for stage in AppState.bootstrap-stages-left : BootstrapStageItem {
+                        stage: stage;
+                    }
+                }
+
+                if AppState.bootstrap-stages-right.length > 0 : VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    for stage in AppState.bootstrap-stages-right : BootstrapStageItem {
+                        stage: stage;
+                    }
+                }
+            }
+        }
+
+        // Collapsible Raw Console Output Disclosure Bar
+        if AppState.bootstrap-lines.length > 0 : VerticalLayout {
+            spacing: Theme.space-sm;
+
+            console-toggle := Rectangle {
+                height: 34px;
+                vertical-stretch: 0;
+                background: console-ta.has-hover ? Theme.bg-hover : Theme.bg-card-alt;
+                border-color: console-fs.has-focus ? Theme.focus-ring : Theme.border-subtle;
+                border-width: console-fs.has-focus ? 2px : 1px;
+                border-radius: Theme.radius-sm;
+
+                accessible-role: button;
+                accessible-label: AppState.bootstrap-console-expanded
+                    ? "Hide Raw Console Output (\{AppState.bootstrap-lines.length} lines)"
+                    : "Show Raw Console Output (\{AppState.bootstrap-lines.length} lines)";
+                accessible-action-default => {
+                    AppState.bootstrap-console-expanded = !AppState.bootstrap-console-expanded;
+                }
+
+                console-fs := FocusScope {
+                    x: 0px;
+                    width: 0px;
+                    key-pressed(event) => {
+                        if (event.text == Key.Return || event.text == Key.Space) {
+                            AppState.bootstrap-console-expanded = !AppState.bootstrap-console-expanded;
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    alignment: space-between;
+
+                    Text {
+                        text: AppState.bootstrap-console-expanded
+                            ? "Hide Raw Console Output (\{AppState.bootstrap-lines.length} lines)"
+                            : "Show Raw Console Output (\{AppState.bootstrap-lines.length} lines)";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-sm;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: AppState.bootstrap-console-expanded ? "▴" : "▾";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-sm;
+                        vertical-alignment: center;
+                    }
+                }
+
+                console-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        console-fs.focus();
+                        AppState.bootstrap-console-expanded = !AppState.bootstrap-console-expanded;
+                    }
+                }
+            }
+
+            if AppState.bootstrap-console-expanded : Rectangle {
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+                vertical-stretch: 0;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 4px;
+                    for line in AppState.bootstrap-lines : Text {
+                        text: line;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-family: "Consolas";
+                        wrap: word-wrap;
+                    }
                 }
             }
         }

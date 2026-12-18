@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/redact"
 )
 
 // Out handles stdout data and stderr progress/NDJSON events.
@@ -29,6 +31,9 @@ func (o *Out) emit(ev event) {
 	if o.Stderr == nil {
 		return
 	}
+	if ev.Text != "" {
+		ev.Text = redact.Secrets(ev.Text)
+	}
 	if o.JSON {
 		ev.TS = time.Now().UTC().Format(time.RFC3339)
 		b, err := json.Marshal(ev)
@@ -45,6 +50,11 @@ func (o *Out) emit(ev event) {
 // Step reports a named stage transition.
 func (o *Out) Step(id, text string) {
 	o.emit(event{Type: "step", ID: id, State: "running", Text: text})
+}
+
+// Stage reports a named stage event with an explicit state (e.g. "running", "ok", "warn").
+func (o *Out) Stage(id, state, text string) {
+	o.emit(event{Type: "step", ID: id, State: state, Text: text})
 }
 
 // OK reports a completed stage or message.

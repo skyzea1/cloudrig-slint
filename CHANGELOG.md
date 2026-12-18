@@ -2,6 +2,109 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v1.0.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.3) — 2026-12-18
+
+### Wave 3B: Multi-VM Targeting, Own PC, Pairing, Storage Controls & Bootstrap Observability (#136, #150, #162, #172, #181, #186, #187, #189, #206, #207, #208, #214, #218, #219, #220, #225, #234, #237)
+
+- **Multi-VM Targeting, Per-VM Tailscale Hostnames & Provider Persistence (#150, #187, #206, #234):**
+  - Enforced strict target flag parsing (`--name`, `--zone`, `--instance-id`, `--disk`, `--size`, `--tailscale-host`), normalized `--zone any`, scoped AWS volume/schedule cleanup to the targeted instance, and prevented secondary VMs from accidentally querying the default `.env` `TAILSCALE_HOSTNAME` (#150, #234).
+  - Persisted `CLOUD_PROVIDER` across GUI restarts and added explicit `--provider` CLI flag routing across `pair`, `logs`, `preflight`, and `latency` (#187).
+  - Derived deterministic per-VM Tailscale hostnames (`DeriveTailscaleHostname`) stored in GCP `tailscale-hostname` labels and AWS `TailscaleHostname` tags, propagating active VM target flags and generation guards across CLI `pair`/`ssh`/`logs`/`watchdog`/`snapshot create` and GUI status polling, Safety, and Spending tabs (#206, #234).
+- **Own PC Mode, Guided Sunshine Pairing & Remote Access (#172, #186, #189, #218):**
+  - Added Own PC Wake-on-LAN (`own wake`), live reachability probes (`own status`), MAC validation, and inline Own PC Sunshine pairing (#186).
+  - Hardened Sunshine pairing with 4-digit PIN validation, Tailscale/Own-PC pre-checks, port `47990` TCP readiness probes, retries, and actionable GUI error hints (#189).
+  - Added guided Moonlight pairing (`cloudrig pair status`, `cloudrig moonlight`), automatic pairing detection before launch, pairing recovery banners, Sunshine credential hydration, copyable IP buttons, and one-click RDP/SSH/Sunshine UI remote-access launchers (#172, #218).
+- **Display Alignment, Preflight Checks, Storage Controls & Watchdog Sync (#136, #162, #207, #208, #214, #225):**
+  - Decoupled `auto` resolution from `auto` FPS with Wayland/macOS/Windows host display probes, structured fallback diagnostics, detected-display preview in Config, high-DPI/ultrawide VDD modes, and `/tmp/cloudrig-display.log` logging (#136, #162, #214).
+  - Added backend `cloudrig preflight` command and Setup tab credential tests, plus unified in-app disk resize/delete and snapshot create/restore/delete actions across GCP and AWS (#207, #208; supersedes #225).
+- **Watchdog Grace Warnings, Live Metadata Sync & Bootstrap Stage Checklist (#181, #219, #220, #237):**
+  - Synced Layer 2 watchdog idle/max-session limits via GCP instance metadata (`cloudrig-watchdog-config`) and AWS EC2 instance metadata tags on save and start (#220).
+  - Added in-VM 2-minute shutdown grace warnings (with cancel on resume) and local GUI 10-minute / 2-minute session countdown banners (#181).
+  - Automated bounded bootstrap polling with failure surfacing (#219) and structured `[cloudrig:stage]` markers, Linux `ERR` fail-fast trapping, shared console/SSH stage parsing, and a 2-column Slint stage checklist with collapsible console output (#237), keeping all Windows EC2 user-data payloads safely under AWS's 16 KiB limit.
+
+## [v1.0.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.2)
+
+### Wave 3A: Backend Performance, Storage Safety & Provisioning Guardrails (#107, #116, #117, #118, #119, #120, #121, #126, #127, #128, #130, #134, #135, #137, #142, #144, #148, #149, #170, #182)
+
+- **Cloud Backend Performance & CLI Consolidation (#107, #116, #117, #118, #119, #120, #121, #126):**
+  - Parallelized GCP discovery dependency pipelines (#116), single-pass billing SKU classification with deferred price parsing (#120), filtered paginated aggregated GCP lookups with matched-resource reuse (#118), and concurrent independent AWS EC2 launch/post-launch stages (#117).
+  - Decoupled AWS status lookups from pricing subprocesses (`GetStatusWithoutPricing` / `GetStatusByIDWithoutPricing`) with retry backoff and caching (#119), skipped firewalled public IP probes while bounding Tailscale lookups (#107), scoped config validation per command with per-region schedule auto-zone caching (#126), and consolidated shared VM start/open, bootstrap log, and target-flag helpers (#121).
+- **Persistent Games Disk & Snapshot Safety (#127, #130, #148, #149, #170, #182):**
+  - Added `READY` and active-attachment preflight guards before reusing, resizing, or deleting GCP disks, plus detached failed-create disk rollback with joined error reporting (#127, #149, #182).
+  - Hardened Windows and Linux persistent games disk setup: OS-mode label checks (`os-mode`), raw-disk header & ext4/partition-table (`PTTYPE`) refusal guards, UUID `/etc/fstab` mounting with reboot `resize2fs`, and snapshot restore preflight validation (#130, #148, #149).
+  - Pinned GCP Spot zone fallback to the existing persistent games disk's zone by default (requiring explicit `--allow-new-games-disk` to create a new empty disk in another zone) and surfaced `WarnEvent` toasts and disk-zone recovery guidance in the Slint GUI (#170).
+  - Made GCP snapshot deletion strictly opt-in (`--include-snapshots`) during `destroy --all` and updated the GUI destroy confirmation modal to clarify that global snapshots are preserved (#182).
+- **Bootstrap, Reinstall & Streaming Tool Hardening (#128, #134, #135, #137, #142, #144):**
+  - Hardened AWS EC2 launch block-device mappings, NVMe EBS sysfs filtering (`Amazon Elastic Block Store` vs ephemeral instance storage), `CLOUDRIG_EXPECT_GAMES_DISK` readiness polling, and volume rollback (#142).
+  - Hardened Windows `reinstall.sh` conversion guardrails, deferred games-disk attach (`cloudrig gcp disk attach`), custom-image pre-stop checks (#137), one-time driver-install reboot ordering, `C:\cloudrig-ready` guards, and Sunshine config preservation (#144), while compacting embedded PowerShell handoff payloads to stay safely under EC2's 16 KiB user-data limit.
+  - Hardened Linux `i386` Sunshine installs and SSH failure handling (#128), Windows tool path precedence & Moonlight health checks (#134), and extracted `BuildMoonlightArgs` with strict `GAME_BITRATE_KBPS` bounds (#135).
+
+## [v1.0.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.1) — 2026-12-16
+
+### Wave 2B: Packaging, Path Canonicalization, Updater State Machine & Wave Automation (#174, #192, #193, #210, #217, #222, #226, #203)
+
+- **Windows PE Metadata, Manifest & Inno Setup Hardening (#174, #226):**
+  - Embedded dynamic Windows PE `VS_FIXEDFILEINFO` / string version metadata from `CLOUDRIG_VERSION` and an `asInvoker` Windows 10/11 DPI-aware manifest in `gui/build.rs` (`gui/build_version.rs`), failing release builds fast on invalid metadata and verifying PE fields in CI (#174).
+  - Enforced native 64-bit Inno Setup directives (`ArchitecturesAllowed=x64compatible`, `ArchitecturesInstallIn64BitMode=x64compatible`), `WorkingDir: "{app}"`, per-user `CloudRigAppMutex` coordination, `[UninstallDelete]` cleanup for transient updater/backend cache artifacts, and HKCU Uninstall `DisplayVersion` synchronization after in-app self-updates (#174, #226).
+- **Canonical User-Data `.env` & Embedded Backend Reliability (#210, #222, #217, #193):**
+  - Unified `.env` resolution across Go CLI and Rust GUI (`CLOUDRIG_ENV` → portable `<exe_dir>/.env` / `.portable` marker → per-user `%APPDATA%\CloudRig\.env`), eliminating fragile working-directory drift while preserving `%APPDATA%\CloudRig\.env` across uninstalls and upgrades (#210, #217).
+  - Hardened `.env` parent directory creation (`0700` on Unix) and lossless `formatEnvValue`/`parseEnvValue` round-tripping for quotes, backslashes, `#`, and boundary spaces; hardened Windows `aws configure` launching via native `OsString`/`PathBuf` and `CREATE_NEW_CONSOLE` (#193).
+  - Preferred the embedded CLI backend on bundled Windows builds with streaming SHA-256 cache verification, atomic `MoveFileExW` extraction (`updater::replace_file_atomic`), a resettable `Mutex` backend cache, structured extraction diagnostics, portable zip parity (removing duplicate sibling `cloudrig.exe`), and an inline **Retry Backend** recovery action in the status banner (#222, #217).
+- **Pure Updater Helpers & Typed Capability/Error State Machine (#192, #203):**
+  - Extracted pure unit-testable updater helpers (`is_valid_pe_file`, `swap_binary_with_rollback`, `parse_release_check_response`), fixed SemVer 2.0.0 `+build` metadata/pre-release precedence, case-insensitive `Bearer`/`Token` sanitization, and aligned Windows `TokenUser` FFI reads (#192).
+  - Added typed `UpdateCapability` (`UpToDate`, `VerifiedOneClickReady`, `ManualDownloadOnly`) and `UpdateErrorKind` (`AuthInvalid`, `AuthForbidden`, `RateLimited`, `Network`, `ReleaseInvalid`, `VerifyFailed`) state machines across backend and Slint UI—decoupling the `GitHub Token` status pill from update apply failures, distinguishing HTTP 403/429 rate limits from auth errors, and adding a crimson failure-recovery banner with `Retry Update` and `Open Releases` actions (#203).
+- **Autonomous Wave Execution & CI Automation:**
+  - Appended the Autonomous Execution & CI Loop Protocol to `AGENTS.md`, added `.github/workflows/wave-automation.yml` (`wave-automerge` via `WAVE_AUTOMERGE_TOKEN` + automatic `--log-failed` PR comments), `scripts/wave-watcher.sh`, and `PROGRESS.md`.
+
+## [v1.0.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.0) — 2026-12-16
+
+### Wave 2A: Defense-in-Depth Security & Supply-Chain Hardening (#103, #104, #105, #106, #132, #139, #185, #176, #115)
+
+- **Network, OAuth2 & DNS Rebinding Protections:**
+  - Validated GCP service-account `token_uri` against trusted Google HTTPS endpoints and disabled HTTP redirects during OAuth2 JWT token exchange (#103).
+  - Enforced `isAllowedIP` (with IPv4-mapped IPv6 unmapping) on every resolved IP inside a custom `http.Transport.DialContext` in `pairSunshine` before opening TCP/TLS connections, preventing DNS rebinding and spoofing (#104).
+- **Local Storage, Execution & Updater Security:**
+  - Moved AWS Spot price cache to a private `0700` per-user cache directory (`os.UserCacheDir`) with atomic temp-file writes (#105).
+  - Added trusted OS-directory system binary resolution (`gui/src/sysbin.rs`) so GUI invocations of `curl`, `winget`, `powershell`, and `cmd` cannot be hijacked via current-directory or untrusted `PATH` binaries (#139).
+  - Bound signed release asset versions strictly to the release tag in `gui/src/updater.rs` and enforced monotonic SemVer checks to block downgrade and spoofed-tag attacks (#132).
+- **Unified Secret Redaction & CLI Masking:**
+  - Unified Go (`internal/redact`) and Rust (`gui/src/redact.rs`) secret redaction with 15 shared cross-language parity fixtures (`testdata/fixtures/secret_redaction_cases.json`), covering GCP private keys, AWS keys/session tokens, `Authorization` headers (`Bearer`/`Basic`/`token`), Google `ya29.` tokens, GitHub tokens, Tailscale keys, CLI credential flags, and NDJSON/log streams (#185).
+  - Masked secret values (`***`) by default in `cloudrig config list` and `cloudrig config get` unless `--reveal-secrets` is passed (updated GUI `fetch_config` accordingly), scrubbed updater `curl` stderr and presigned URL query tokens, and cleared sensitive env vars in VM scripts (#176).
+- **VM Bootstrap ACLs & Cryptographic Pinning:**
+  - Hardened Windows bootstrap staging ACLs (`C:\ProgramData\CloudRig` and `bootstrap.ps1` restricted to `SYSTEM` and `Administrators`) and deleted `bootstrap.ps1` from both staged paths after setup completion (#106).
+  - Pinned third-party Linux and Windows VM bootstrap download URLs (`reinstall.sh`, Tailscale keyring/MSI, Sunshine `.deb`/MSI, NVIDIA GRID driver, Virtual Display Driver, VC++ Redist, DirectX, VB-Audio) with fail-closed SHA-256 verification (#115).
+
+## [v0.9.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.9) — 2026-12-16
+
+### Wave 1B: Core Foundations, Toolchain Modernization & Dead-Code Cleanup (#129, #108, #110, #114, #154, #213, #133, #145, #160, #215)
+
+- **Toolchain & Cleanup:**
+  - Replaced unmaintained `winres` build dependency with `winresource` (`gui/Cargo.toml`, `gui/Cargo.lock`, `gui/build.rs`) (#129).
+  - Removed unused `lib/windows-bootstrap.ps1` and its test audit, plus legacy `ProbeTCP`/`pollInterval` shims, unused Go wrappers (`listAcceleratorTypes`, `extractSerialBootstrapLines`), dead Slint save callbacks / `recent-logs` pipeline, and stale Rust `#[allow(dead_code)]` suppressions (#108, #110, #133, #213).
+- **Shared Go & Rust Helpers + Testability:**
+  - Extracted shared cloud helpers (`NormalizeRFC3339`, `FormatList`, `GamesStorageName`) into `internal/cloudutil` and `(*Env).ValidateSafetySettings` into `internal/config` (#114).
+  - Introduced injectable `streamRuntime` (`internal/stream/runtime.go`) and `cliDeps` (`cmd/cloudrig/deps.go`) structs with parallel Go unit tests (#154).
+  - Consolidated duplicated Rust GUI helpers (`JsonFetchFailure`/`JsonFetchErrorPolicy::into_event`, `build_active_vm_rows`, `state::is_built_in_gpu_machine_type`) and extracted internal Slint `FieldLabelBlock`/`FormFieldLayout` form layout primitives with zero visual diff (#145, #215).
+  - Hardened `gcp_region_from_zone` edge-case guards, expanded `gui/src/regions.rs` and `gui/src/state.rs` unit tests, and made `TestDiscoverCriticalPathTwoStages` deterministic under Windows `-race` CI scheduling jitter (#160).
+
+## [v0.9.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8) — 2026-12-16
+
+### Wave 1A: CI Verification Gates, Release Hardening & Documentation Refactor (#102, #109, #112, #113, #123, #140, #141, #212, #201, #239)
+
+- **CI Supply-Chain & Execution Hardening (`.github/workflows/windows-build.yml`, `.github/dependabot.yml`):**
+  - Pinned all GitHub Actions references to immutable commit SHAs and added weekly Dependabot updates for `github-actions` (#102).
+  - Added job-level `timeout-minutes` limits (`verify: 30`, `build-windows: 45`, `publish-release: 15`) (#109).
+  - Enforced PowerShell 7.4+ strict native error handling (`$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true`) via job-level `defaults.run.shell` and materialized `git tag` arrays before pipeline truncation (#112).
+  - Gated manual `workflow_dispatch` runs to dry-run artifact builds by default (`publish_release: false`), split PR/dry-run vs. release concurrency groups, and enforced fail-closed `RELEASE_SIGNING_KEY` signing with explicit `SHA256SUMS.txt` / `SHA256SUMS.txt.sig` uploads and `fail_on_unmatched_files: true` (#113, #123).
+- **Expanded PR Verification, Bootstrap Linting & Installer Smoke Testing:**
+  - Added `bash -n lib/bootstrap.sh` and `shellcheck --severity=warning lib/bootstrap.sh` checks to `verify`, `lefthook.yml`, and `AGENTS.md` (#140).
+  - Hardened `lefthook.yml` (`gofmt` exit-code propagation, `--locked` on Clippy/Rust tests, expanded `go-test`/`rust-fmt` globs) and aligned `.github/pull_request_template.md` (#141).
+  - Built bundled `gui/assets/cloudrig.exe` (`> 1024` bytes) in PR `verify` so `has_bundled_backend` is compiled and tested on pull requests, and ported subprocess pipe-drain/timeout/cancel and Windows NTFS owner-only DACL tests to run natively on Windows (#212, #122).
+  - Added a silent Windows Inno Setup smoke test (install, upgrade preserving `.env`, uninstall) in `build-windows`, plus targeted unit tests for `DefaultEnvPath`, non-ASCII `.env` paths, `CheckDeps`/`probeCLI`, `winget` progress parsing, and Windows NTFS DACL verification (#201).
+- **User-Facing README & Modular `docs/` Refactor (#239):**
+  - Refactored `README.md` into a concise 99-line user landing page and moved deep-dive technical guides into `docs/CLI.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, and `docs/DEVELOPMENT.md`.
+  - Updated `AGENTS.md` to codify keeping `README.md` concise and user-facing while routing implementation details to `CHANGELOG.md` and `docs/*.md`.
+
 ## [v0.9.7](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.7) — 2026-12-14
 - **WCAG 2.2 Accessibility Pass (`#59`, `#60`, `#55`, `#56` — Completes Wave 5 & Full Backlog 100%):**
   - **Accessible Progress Indicators, Live Regions & Adjustable Toast Timing (`#59`):** Added reusable `ProgressBar` (`accessible-role: progress-indicator`, `0..100` integer `accessible-value`, `accessible-label`, integer-debounced updates) replacing inline progress rectangles in the top status banner (`gui/ui/app.slint`), **Config → Tools & Updates** (`gui/ui/tabs/config_tab.slint`), and **Setup → Step 1** (`gui/ui/tabs/setup_tab.slint`). Added `AccessibleToast` (`polite`/`assertive` live region, hover/focus pause-and-resume via `ToastTimer`, persistent error toasts, `"Dismiss notification"` accessible label, sticky `ConfigSaveBar` Y-offset), live-region announcements on the top status banner, and the `UI_TOAST_TIMEOUT_SEC` (`4s` / `10s` / `20s` / `Off (Manual dismiss)`) setting in **Config → Notifications & Accessibility** (`internal/config/config.go`, `gui/src/controller.rs`, `gui/src/settings.rs`).
